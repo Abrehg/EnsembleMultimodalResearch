@@ -1,1 +1,46 @@
+# --- macOS and editor files (the cluster mount writes ._* companions next to every file) ---
+.DS_Store
+._*
+.vscode/
+
+# --- Python caches ---
+__pycache__/
+*.py[cod]
+
+# --- Credentials and local environment: never commit these ---
+.env
+*.env
+.hf_token
+.wandb_key
+secrets*
+!secrets.env.example
+
+# --- Model weights, run directories and experiment output (large, reproducible, or machine-specific) ---
+/weights/
+/weights_archive/
+/runs/
+/studies/
+/bench/
+/scratch/
 /wandb
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.tmp*
+
+# --- Cluster job output and resume state ---
+*_slurm-*.out
+*_slurm-*.err
+*.jobs
+*.log
+*.bak*
+*.prev-*
+*_progress*.json
+*_progress*.json.*
+
+# --- Run records kept locally: job logs, result files, archives, gate records ---
+/Logs/jobs/
+/Logs/results/
+/Logs/archive/
+/Logs/gates/
