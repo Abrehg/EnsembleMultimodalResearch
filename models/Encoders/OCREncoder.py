@@ -8,7 +8,7 @@ import torch.utils.checkpoint as checkpoint
 
 
 def createOCREncoder(dim=1024, local_layers=6, global_layers=3, refiner_layers=2,
-                     num_output_tokens=256, window_size=7, patch_size=16):
+                     num_output_tokens=256, window_size=7, patch_size=16, direct_bridge=False):
     """Factory mirroring createVisionEncoder/createTextEnc's ``dim=`` convention
     (see VisionEncoder.py / TextEncoder.py). Layer counts are scaled down from
     the reference methodology's 12/6/3 split (see OCR_Encoding_Expert_Methodology.md)
@@ -18,6 +18,7 @@ def createOCREncoder(dim=1024, local_layers=6, global_layers=3, refiner_layers=2
         in_channels=3, dim=dim, patch_size=patch_size, window_size=window_size,
         local_layers=local_layers, global_layers=global_layers,
         refiner_layers=refiner_layers, num_output_tokens=num_output_tokens,
+        direct_bridge=direct_bridge,
     )
 
 
@@ -191,17 +192,39 @@ class GlobalOCREncoder(nn.Module):
 # than for the fixed-crop images the rest of this project's encoders see).
 # =========================================================================== #
 class CompressionBridge(nn.Module):
-    def __init__(self, dim=1024, num_output_tokens=256, nhead=8):
+    """Learned queries cross-attend into the page tokens. With `direct=True` (Round 11 of CHANGELOG_ocr_to_text.md) there is a second, direct path: the page tokens are average-pooled
+    along the sequence into `num_output_tokens` runs (in row-major order a run of about 12 patches is a stretch of one text line) and projected into the output. The first encoder had
+    only the query path, and training found the way out of every pretraining loss through it: tokens that are the same for every page (a text page and a blank page differed by 0.1%).
+    The direct path carries the page's own features to the output without passing through a learned-query bottleneck, so a constant output is no longer the cheap solution."""
+
+    def __init__(self, dim=1024, num_output_tokens=256, nhead=8, direct=False):
         super().__init__()
+        self.num_output_tokens = num_output_tokens
         self.queries = nn.Parameter(torch.randn(1, num_output_tokens, dim) * 0.02)
         self.attn = nn.MultiheadAttention(embed_dim=dim, num_heads=nhead, batch_first=True)
         self.out_proj = nn.Linear(dim, dim)
+        self.direct = False
+        self.slots = 0
+        if direct:
+            self.enable_direct(dim, int(direct))             # True = one pooled run per output token; an int n >= 2 keeps n sub-positions per token
+
+    def enable_direct(self, dim, slots=1):
+        """`slots` > 1 (Round 13 of CHANGELOG_ocr_to_text.md): the run of patches behind one output token is pooled into `slots` consecutive sub-runs that are projected TOGETHER, so the
+        token keeps the coarse order of what lies inside its run (a plain average of the run cannot tell 'tac' from 'cat'). slots = 1 is the earlier behaviour, bit for bit."""
+        self.skip_proj = nn.Linear(slots * dim, dim)
+        self.slots = int(slots)
+        self.direct = True
 
     def forward(self, x):
         B = x.size(0)
         q = self.queries.expand(B, -1, -1)
         pooled, _ = self.attn(q, x, x)
-        return self.out_proj(pooled)
+        y = self.out_proj(pooled)
+        if self.direct:
+            n = self.num_output_tokens
+            runs = F.adaptive_avg_pool1d(x.transpose(1, 2), n * self.slots).transpose(1, 2)        # [B, n * slots, D]; the bins of token j are the bins j*slots .. j*slots + slots - 1
+            y = y + self.skip_proj(runs.reshape(B, n, self.slots * x.size(-1)))
+        return y
 
 
 # =========================================================================== #
@@ -249,7 +272,7 @@ class OCREncoder(nn.Module):
 
     def __init__(self, in_channels=3, dim=1024, patch_size=16, window_size=7,
                 local_layers=6, global_layers=3, refiner_layers=2,
-                num_output_tokens=256, nhead=8, dropout=0.1):
+                num_output_tokens=256, nhead=8, dropout=0.1, direct_bridge=False):
         super().__init__()
         assert dim % nhead == 0, f"dim ({dim}) must be divisible by nhead ({nhead})"
         self.dim = dim
@@ -264,7 +287,7 @@ class OCREncoder(nn.Module):
             dim=dim, num_layers=global_layers, nhead=nhead, dropout=dropout,
         )
         self.compression_bridge = CompressionBridge(
-            dim=dim, num_output_tokens=num_output_tokens, nhead=nhead,
+            dim=dim, num_output_tokens=num_output_tokens, nhead=nhead, direct=direct_bridge,
         )
         self.refiner = OCRFeatureRefiner(
             dim=dim, num_layers=refiner_layers, nhead=nhead, dropout=dropout,
@@ -293,6 +316,13 @@ class OCREncoder(nn.Module):
 
     def load_weights(self, filename, map_location=None, strict=True):
         state_dict = torch.load(filename, map_location=map_location)
+        # weights written by the repaired encoder (ocr_read_pretrain.py) carry the bridge's direct path: build it before loading, so that every loader of this class (the OCR
+        # stage, the reasoning stage, the evaluations) reads both kinds of file with the one call
+        if "compression_bridge.skip_proj.weight" in state_dict:
+            slots = max(1, state_dict["compression_bridge.skip_proj.weight"].shape[1] // self.dim)       # the file says how many sub-positions its direct path keeps
+            if not self.compression_bridge.direct or self.compression_bridge.slots != slots:
+                self.compression_bridge.enable_direct(self.dim, slots)
+                self.compression_bridge.to(next(self.parameters()).device)
         self.load_state_dict(state_dict, strict=strict)
 
     def store_weights(self, path, filename):

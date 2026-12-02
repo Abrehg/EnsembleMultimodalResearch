@@ -1,0 +1,36 @@
+{
+  "candidate": "c18",
+  "score": 0.45020414680248577,
+  "gap": 3.1086,
+  "step": 3000,
+  "config_env": {
+    "T2T_DECODER_RECURSIVE_STEPS": "1",
+    "T2T_DECODER_EMB_INIT": "scaled",
+    "T2T_DECODER_LR_SCALE": "0.3",
+    "T2T_GRAD_CLIP": "0.0",
+    "T2T_DECODER_DROPOUT": "0.1",
+    "T2T_DECODER_ACT_EPS": "0.01",
+    "T2T_DECODER_FFN_GATE": "1"
+  },
+  "overrides": {
+    "hp.learning_rate": 0.00025414302098716765,
+    "hp.weight_decay": 0.03,
+    "hp.warmup_steps": 100,
+    "hp.label_smoothing": 0.1,
+    "hp.batch_size": 16,
+    "reward.ponder_cost_coef": 0.05,
+    "reward.decoder_diversity_coef": 0.0,
+    "reward.decoder_diversity_contrastive_coef": 0.0,
+    "reward.blank_answer_penalty_coef_end": 1.0,
+    "reward.scheduled_sampling_prob": 0.35,
+    "reward.entropy_coef": 0.0
+  },
+  "weights": [
+    "t2t_stage0_combine_best_epoch_0004_batch_0000000_valLoss0.1538.pt",
+    "t2t_stage0_expert_registry_best_epoch_0004_batch_0000000_valLoss0.1538.pt",
+    "t2t_stage0_router_best_epoch_0004_batch_0000000_valLoss0.1538.pt",
+    "t2t_stage0_text_output_best_epoch_0004_batch_0000000_valLoss0.1538.pt"
+  ],
+  "run_dir": "runs/stage0_4852431",
+  "created": "2026-10-14 05:52:42"
+}

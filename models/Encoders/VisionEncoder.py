@@ -83,7 +83,7 @@ class RoPEEncoderLayer(nn.Module):
     """Pre-norm transformer block using AxialRoPEAttention instead of the
     absolute-position self-attention nn.TransformerEncoderLayer would use."""
 
-    def __init__(self, d_model, nhead, dim_feedforward, dropout=0.1):
+    def __init__(self, d_model, nhead, dim_feedforward, dropout=0.1, resid_scale=1.0):
         super().__init__()
         self.norm1 = nn.LayerNorm(d_model)
         self.attn = AxialRoPEAttention(d_model, nhead, dropout)
@@ -95,18 +95,28 @@ class RoPEEncoderLayer(nn.Module):
             nn.Linear(dim_feedforward, d_model),
             nn.Dropout(dropout),
         )
+        # Plain float, not a parameter, so the state_dict is unchanged. 1.0 is
+        # the existing architecture (x * 1.0 is exact in float).
+        self.resid_scale = float(resid_scale)
 
     def forward(self, x, coords):
-        x = x + self.attn(self.norm1(x), coords)
-        x = x + self.mlp(self.norm2(x))
+        x = x + self.resid_scale * self.attn(self.norm1(x), coords)
+        x = x + self.resid_scale * self.mlp(self.norm2(x))
         return x
 
 
 class RoPETransformerEncoder(nn.Module):
-    def __init__(self, d_model, nhead, dim_feedforward, num_layers, dropout=0.1):
+    def __init__(self, d_model, nhead, dim_feedforward, num_layers, dropout=0.1, resid_scale=None):
         super().__init__()
+        # resid_scale: multiplies each block's residual branches. None reads
+        # ENC_PRE_CONTEXT_RESID_SCALE (default 1.0 = the existing architecture).
+        # Offline test of rank collapse in the untrained blocks, see
+        # CHANGELOG_VisionEncoder.md and CHANGELOG_enc_pre.md, Round 13.
+        if resid_scale is None:
+            resid_scale = float(os.environ.get("ENC_PRE_CONTEXT_RESID_SCALE", "1.0"))
+        self.resid_scale = resid_scale
         self.layers = nn.ModuleList([
-            RoPEEncoderLayer(d_model, nhead, dim_feedforward, dropout)
+            RoPEEncoderLayer(d_model, nhead, dim_feedforward, dropout, resid_scale=resid_scale)
             for _ in range(num_layers)
         ])
 

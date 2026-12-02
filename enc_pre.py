@@ -245,7 +245,7 @@ if MODELS_DIR not in sys.path:
 # filesystems are periodically purged and losing any of these would
 # silently reset or corrupt an in-progress pipeline (weights were already
 # here; STUDY_DIR/PROGRESS_PATH moved off scratch for the same reason).
-SCRATCH_DIR = "/gpfs/u/home/ENMM/ENMMsrtk/scratch/"
+SCRATCH_DIR = os.path.join(os.environ.get("CLUSTER_SCRATCH") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "scratch"), "")
 DATA_DIR = os.path.join(SCRATCH_DIR, "enc_pre_data")
 # All weight files -- including the resumable "_wrapper" checkpoints --
 # live here on barn, never on scratch. scratch is reserved strictly for
@@ -253,6 +253,21 @@ DATA_DIR = os.path.join(SCRATCH_DIR, "enc_pre_data")
 WEIGHTS_DIR = os.path.join(PROJECT_DIR, "weights")
 STUDY_DIR = os.path.join(PROJECT_DIR, "studies", "enc_pre")
 PROGRESS_PATH = os.path.join(PROJECT_DIR, "enc_pre_progress.json")
+# Isolated run directory, used by the sharpness-weight A/B arms (see
+# test_sharpness_weight.sh). When ENC_PRE_RUN_DIR is set, weights and both
+# progress files live under it, so a short arm cannot write into the main run's
+# checkpoints or mark the shared vision stage complete. The main progress file is
+# copied in once, so the arm starts from the same completed text stages.
+# Caveat: the arm's WEIGHTS_DIR starts empty, so any stage that reads a text
+# encoder checkpoint from WEIGHTS_DIR would fail there. The vision SSL stage does not.
+RUN_DIR = os.environ.get("ENC_PRE_RUN_DIR")
+if RUN_DIR:
+    import shutil
+    WEIGHTS_DIR = os.path.join(RUN_DIR, "weights")
+    PROGRESS_PATH = os.path.join(RUN_DIR, "enc_pre_progress.json")
+    os.makedirs(RUN_DIR, exist_ok=True)
+    if not os.path.isfile(PROGRESS_PATH) and os.path.isfile(os.path.join(PROJECT_DIR, "enc_pre_progress.json")):
+        shutil.copy2(os.path.join(PROJECT_DIR, "enc_pre_progress.json"), PROGRESS_PATH)
 HF_CACHE = os.path.join(DATA_DIR, "hf_cache")
 
 TOKENIZER_PATH = os.path.join(MODELS_DIR, "Encoders", "multimodal_bpe.model")
@@ -409,6 +424,17 @@ HYPERPARAMS = {
         "batch_size": 64,
         "lr": 0.0004,
         "warmup_steps": 10_000,
+        # Optional lr decay for the first SSL phase (Round 19), off by default so existing runs and resumes keep the constant
+        # schedule. ENC_PRE_LR_DECAY=cosine with ENC_PRE_LR_DECAY_START=<iteration> holds the lr until that iteration and then
+        # decays it by a half cosine to ENC_PRE_LR_MIN_SCALE x lr at ENC_PRE_LR_DECAY_END (0 = the phase's target_iters).
+        # The start is required, so a resume cannot silently jump the lr: set it to the iteration you resume from.
+        "lr_decay": os.environ.get("ENC_PRE_LR_DECAY", "none"),
+        "lr_decay_start": int(os.environ.get("ENC_PRE_LR_DECAY_START", -1)),
+        "lr_decay_end": int(os.environ.get("ENC_PRE_LR_DECAY_END", 0)),
+        "lr_min_scale": float(os.environ.get("ENC_PRE_LR_MIN_SCALE", 0.025)),
+        # Appearance augmentation of each crop (Round 19): "crop" = random-resized crops only (every run so far),
+        # "light" = + flip, brightness/contrast/saturation jitter, random grayscale, "dino" = light + hue, blur, solarize.
+        "augment": os.environ.get("ENC_PRE_AUGMENT", "crop"),
         "weight_decay": 0.04,
         "teacher_momentum": 0.999,          # constant EMA momentum, no schedule
         "dino_out_dim": 8192,               # scaled down from the paper's 256k
@@ -416,7 +442,9 @@ HYPERPARAMS = {
         "head_hidden_dim": 2048,
         "head_bottleneck_dim": 256,
         "sinkhorn_iters": 3,
-        "sinkhorn_epsilon": 0.05,
+        # ENC_PRE_SINKHORN_EPS overrides this for the epsilon test arms (see
+        # test_sinkhorn_eps.sh). The main run leaves it unset.
+        "sinkhorn_epsilon": float(os.environ.get("ENC_PRE_SINKHORN_EPS", 0.05)),
         "student_temp": 0.1,
         "koleo_weight": 0.1,
         # dino_sharpness_loss (see its own docstring): fights a DIFFERENT
@@ -432,7 +460,18 @@ HYPERPARAMS = {
         # objectives. No prior tuning data for this exact term yet; revisit
         # once a verification run's own "sharpness" metric shows whether
         # dino actually breaks away from the log(K) ceiling at this weight.
-        "sharpness_weight": 0.5,
+        # ENC_PRE_SHARPNESS_WEIGHT overrides this for the A/B arms (see
+        # test_sharpness_weight.sh); the main run leaves it unset. Default 0 since Round 15: the term was
+        # added for a plateau that was the teacher BatchNorm bug, and with the fix 0.5 stalls learning
+        # (DINO 10.47 vs 7.94 at 5k iterations).
+        "sharpness_weight": float(os.environ.get("ENC_PRE_SHARPNESS_WEIGHT", 0.0)),
+        # DINO head prototypes are cosine-normalized (DINO-v2 style): logits are
+        # cos(feature, prototype) * dino_logit_scale, in [-1, 1] before the
+        # student/teacher temperatures. The old raw-linear head stalled at a
+        # near-uniform student (see CHANGELOG_enc_pre.md Round 6). iBOT keeps
+        # the raw head, since it never plateaued.
+        "dino_normalize_prototypes": True,
+        "dino_logit_scale": 1.0,
         "gram_weight": 2.0,
         "mask_ratio_range": (0.1, 0.5),
         "n_global_crops": 2,
@@ -473,7 +512,9 @@ HYPERPARAMS = {
         },
 
         # Phase 0b-1a/b: initial + continued SSL pretraining.
-        "target_iters": 200_000,             # bump + resubmit to extend 0b-1b
+        # ENC_PRE_TARGET_ITERS shortens the stage for the sharpness A/B arms
+        # (see test_sharpness_weight.sh); the main run leaves it unset.
+        "target_iters": int(os.environ.get("ENC_PRE_TARGET_ITERS", 200_000)),  # bump + resubmit to extend 0b-1b
         "gram_candidate_min_iter": 100_000,   # window for saving a Gram-teacher snapshot
         "gram_candidate_max_iter": 200_000,
         "eval_every": 20_000,                # patch-similarity visualization cadence
@@ -484,14 +525,15 @@ HYPERPARAMS = {
         # anchoring -- this is the "clean maps -> keep going, degrading maps
         # -> proceed" decision from the phase spec, made explicit instead of
         # automated (patch-map quality isn't something to threshold blindly).
-        "proceed_to_gram_anchoring": False,
+        # ENC_PRE_PROCEED_GRAM=1 sets it from the environment (Round 20), so a resubmission does not need an edit to this file.
+        "proceed_to_gram_anchoring": os.environ.get("ENC_PRE_PROCEED_GRAM", "0") == "1",
 
-        # Phase 0b-1c: Gram anchoring refinement.
-        "gram_anchor_iters": 50_000,
+        # Phase 0b-1c: Gram anchoring refinement. ENC_PRE_GRAM_ITERS shortens it for a smoke test (Round 20).
+        "gram_anchor_iters": int(os.environ.get("ENC_PRE_GRAM_ITERS", 50_000)),
         "gram_teacher_update_every": 10_000,
 
-        # Phase 0b-1d: high-resolution adaptation.
-        "hires_iters": 10_000,
+        # Phase 0b-1d: high-resolution adaptation. ENC_PRE_HIRES_ITERS shortens it for a smoke test (Round 20).
+        "hires_iters": int(os.environ.get("ENC_PRE_HIRES_ITERS", 10_000)),
         "hires_global_crop_sizes": [512, 768],
         "hires_local_crop_sizes": [112, 168, 224, 336],
     },
@@ -503,6 +545,17 @@ STAGES = [
     "vision_ssl_pretrain", "vision_gram_anchor", "vision_hires_adapt",
     "image_tune", "image_train",
 ]
+
+
+def stop_before_stage(stage, stop_after, completed):
+    """ENC_PRE_STOP_AFTER (Round 21): True when ``stop_after`` (a stage name) is already complete and ``stage`` comes after it in STAGES,
+    so run_stages stops there instead of starting the next stage. The chained arm jobs set it to vision_hires_adapt: the run directory of
+    an arm has no text encoder weights, so continuing into image_tune (an Optuna study that folds the frozen text encoder in) would only fail."""
+    if not stop_after:
+        return False
+    if stop_after not in STAGES:
+        raise ValueError(f"ENC_PRE_STOP_AFTER must be one of {STAGES}, got {stop_after!r}")
+    return stop_after in completed and STAGES.index(stage) > STAGES.index(stop_after)
 
 # Universal Dependencies relation label set (fixed so head size is known up
 # front, independent of which UD treebank slice we happen to load).
@@ -529,6 +582,17 @@ NUM_COREF = 3                    # GAP: pronoun corefers with A, B, or neither
 NUM_INSTANCE_CLASSES = 1000      # imagenet-1k
 NUM_SEG_CLASSES = 151            # ADE20K (150 classes + background/unlabeled=0)
 NUM_GQA_ANSWERS = 500            # top-K relation/answer vocab, built from data
+
+
+def check_labels(task_name, labels, num_classes, ignore=None):
+    """Raise a clear error on the CPU when a class label is outside [0, num_classes). A cross-entropy loss on the GPU turns the same fault into
+    an asynchronous device-side assertion ("t >= 0 && t < n_classes") that surfaces at some later, unrelated call (image_tune, job 4884329,
+    2026-10-22: 12 of 3,200 checked ADE20K rows carried a label up to 160 after a smoothing resize)."""
+    values = [int(v) for v in (labels.reshape(-1).tolist() if hasattr(labels, "reshape") else labels)]
+    bad = [v for v in values if (v < 0 or v >= num_classes) and v != ignore]
+    if bad:
+        raise ValueError(f"{task_name}: class label(s) outside [0, {num_classes}): {sorted(set(bad))[:8]}")
+    return labels
 NUM_REGISTERS = 4                # VisionEncoder register tokens (see VisionEncoder.py)
 
 # Dataset identifiers.
@@ -844,6 +908,30 @@ def make_lr_lambda(warmup_steps, total_steps, min_scale=0.1):
     return lr_lambda
 
 
+def check_lr_decay(decay, decay_start, decay_end):
+    """Fail before training starts on a decay setting that would silently do the wrong thing."""
+    if decay == "none":
+        return
+    if decay != "cosine":
+        raise ValueError(f"ENC_PRE_LR_DECAY must be 'none' or 'cosine', got {decay!r}")
+    if decay_start < 0:
+        raise ValueError("ENC_PRE_LR_DECAY=cosine needs ENC_PRE_LR_DECAY_START (the iteration the decay begins at; use the "
+                         "iteration you resume from, so the lr is continuous)")
+    if decay_end <= decay_start:
+        raise ValueError(f"lr decay end ({decay_end}) must be after its start ({decay_start})")
+
+
+def ssl_lr_scale(step, warmup_steps, decay="none", decay_start=-1, decay_end=0, min_scale=0.025):
+    """lr multiplier for the SSL phases. Linear warmup, then constant (decay="none": the schedule every run so far used), or with
+    decay="cosine" constant until decay_start and then a half cosine down to min_scale at decay_end, held there afterwards. The
+    warmup and decay factors multiply, and the multiplier is exactly 1.0 up to decay_start, so a resume at decay_start has no jump."""
+    warm = (step + 1) / warmup_steps if warmup_steps > 0 and step < warmup_steps else 1.0
+    if decay == "none" or step <= decay_start:
+        return warm
+    t = min(1.0, (step - decay_start) / (decay_end - decay_start))
+    return warm * (min_scale + 0.5 * (1.0 - min_scale) * (1.0 + math.cos(math.pi * t)))
+
+
 def _atomic_torch_save(obj, path, retries=3, backoff_seconds=5.0):
     """torch.save is not atomic and not resilient to transient filesystem
     hiccups -- a write failure partway through (seen in practice as
@@ -1059,16 +1147,15 @@ class ImagePretrainWrapper(nn.Module):
         # Prefer the most-refined SSL phase's output (Phase 0b-1d high-res
         # adaptation), falling back to earlier phases if a later one hasn't
         # been run yet (see the module docstring's Vision SSL section).
-        ssl_ckpt = None
-        for ssl_prefix in ("vision_hires_adapt", "vision_gram_anchor", "vision_ssl_pretrain"):
-            ssl_ckpt = (find_weights(f"{ssl_prefix}_encoder", "best")
-                       or find_weights(f"{ssl_prefix}_encoder", "latest"))
-            if ssl_ckpt:
-                break
+        ssl_ckpt = find_ssl_init_checkpoint()
         if ssl_ckpt:
             self.encoder.load_weights(ssl_ckpt, map_location="cpu")
             print(f"[image] encoder initialised from SSL pretraining "
                   f"checkpoint {os.path.basename(ssl_ckpt)}")
+        elif strict_init():
+            raise RuntimeError(f"ENC_PRE_STRICT_INIT=1: no vision_(hires_adapt|gram_anchor|ssl_pretrain)_encoder_(best|latest)_epoch_*.pt in "
+                               f"{WEIGHTS_DIR}; the image encoder would start from random weights. Copy the SSL encoder here "
+                               f"(adopt_encoder_run.sh) or point ENC_PRE_RUN_DIR at the run that holds it.")
         else:
             print("[image] WARNING: no SSL pretraining checkpoint found "
                   "(vision_hires_adapt/vision_gram_anchor/vision_ssl_pretrain); "
@@ -1754,7 +1841,7 @@ class InstanceTask(Task):
     def collate(self, rows, ctx):
         size, device = ctx["cfg"]["image_size"], ctx["device"]
         imgs = torch.stack([_load_image_tensor(r["image"], size) for r in rows])
-        labels = torch.tensor([r["label"] for r in rows], device=device)
+        labels = check_labels("instance", torch.tensor([r["label"] for r in rows]), NUM_INSTANCE_CLASSES).to(device)
         return {"images": imgs.to(device), "labels": labels}
 
     def loss_acc(self, wrapper, batch):
@@ -1979,8 +2066,8 @@ class VRDTask(Task):
         imgs = torch.stack([_load_image_tensor(r["image"], size) for r in rows])
         # The subject/object phrase is what the frozen text encoder grounds on.
         phrases = [f"{r['subject']} and {r['object']}" for r in rows]
-        return {"images": imgs.to(device), "phrases": phrases,
-                "labels": torch.tensor([r["pred_id"] for r in rows], device=device)}
+        labels = check_labels("vrd", torch.tensor([r["pred_id"] for r in rows]), NUM_GQA_ANSWERS).to(device)
+        return {"images": imgs.to(device), "phrases": phrases, "labels": labels}
 
     def loss_acc(self, wrapper, batch):
         img_feats = wrapper.features(batch["images"]).mean(dim=1)     # [B, D]
@@ -2014,9 +2101,13 @@ class SemSegTask(Task):
         segs = []
         for r in rows:
             import numpy as np
-            a = r["annotation"].convert("L").resize((g, g))
+            # resample=0 is NEAREST: the pixels are class ids, so they must not be interpolated. The default for this mode (bicubic) blended
+            # neighbouring ids into ids that name no region and overshot past 150 at boundaries (labels up to 160 for 151 classes).
+            a = r["annotation"].convert("L").resize((g, g), 0)
             segs.append(torch.from_numpy(np.asarray(a, dtype="int64")).reshape(-1))
-        return {"images": imgs.to(device), "seg": torch.stack(segs).to(device)}
+        seg = torch.stack(segs)
+        check_labels("semseg", seg, NUM_SEG_CLASSES)
+        return {"images": imgs.to(device), "seg": seg.to(device)}
 
     def loss_acc(self, wrapper, batch):
         feats = wrapper.features(batch["images"])                 # [B, g*g, D]
@@ -2374,6 +2465,24 @@ def validate(wrapper, tasks, ctx, batch_size):
 # --------------------------------------------------------------------------- #
 # Frozen text encoder (for image tasks that require it)
 # --------------------------------------------------------------------------- #
+def strict_init():
+    """ENC_PRE_STRICT_INIT=1 (default off): the image stages stop with an error instead of a warning when the encoder they are meant to start
+    from is missing. Without it a missing text encoder or a missing SSL checkpoint only prints a warning and the stage runs on RANDOM weights
+    (the arm run directories of the encoder chain hold the SSL encoders but no text encoder, which is exactly that case)."""
+    return os.environ.get("ENC_PRE_STRICT_INIT", "0") == "1"
+
+
+def find_ssl_init_checkpoint():
+    """The SSL checkpoint the image encoder starts from: the most refined phase that exists (high-resolution adaptation, then Gram
+    anchoring, then the pretraining), 'best' before 'latest'. None when there is none."""
+    for ssl_prefix in ("vision_hires_adapt", "vision_gram_anchor", "vision_ssl_pretrain"):
+        ssl_ckpt = (find_weights(f"{ssl_prefix}_encoder", "best")
+                    or find_weights(f"{ssl_prefix}_encoder", "latest"))
+        if ssl_ckpt:
+            return ssl_ckpt
+    return None
+
+
 def load_frozen_text_encoder(cfg, device):
     from models.Encoders.TextEncoder import createTextEnc
 
@@ -2382,6 +2491,9 @@ def load_frozen_text_encoder(cfg, device):
     if best:
         enc.load_weights(best, map_location=device)
         print(f"[image] loaded frozen text encoder from {os.path.basename(best)}")
+    elif strict_init():
+        raise RuntimeError(f"ENC_PRE_STRICT_INIT=1: no trained text_encoder_(best|latest)_epoch_*.pt in {WEIGHTS_DIR}; the image stages would run on a "
+                           f"RANDOM frozen text encoder. Put the text encoder (or a link to it) there first.")
     else:
         print("[image] WARNING: no trained text encoder found; using random init")
     enc.eval()
@@ -2436,7 +2548,7 @@ def make_image_wrapper(config, active_names, device):
 # ImagePretrainWrapper, which now always calls the encoder with the default
 # crop_type="global").
 # =========================================================================== #
-SSL_PROGRESS_PATH = os.path.join(PROJECT_DIR, "vision_ssl_progress.json")
+SSL_PROGRESS_PATH = os.path.join(RUN_DIR or PROJECT_DIR, "vision_ssl_progress.json")
 
 
 def load_ssl_state():
@@ -2468,7 +2580,7 @@ def save_ssl_state(state):
 # single one of target_iters batches, for the entire (very long) run.
 # --------------------------------------------------------------------------- #
 def _materialize_image_pool(hf_id, cap, pool_name, retries=3, backoff_seconds=60.0,
-                             config_name=None):
+                             config_name=None, cache_only=False):
     """Pre-download (bounded to `cap` rows, or the whole split if `cap` is
     None) and cache a single image source to local disk ONCE -- same idiom
     as every Task.download(cap)/build() pool below. A later call (any rank,
@@ -2525,14 +2637,17 @@ def _materialize_image_pool(hf_id, cap, pool_name, retries=3, backoff_seconds=60
         # nothing printed for it, the log's first visible SSL-data line was
         # imagenet21k's (genuinely, by design) live download, making it
         # look like nothing local was being used at all.
-        print(f"[ssl-data] {pool_name}: found existing local pool -> {path} "
+        _ssl_data_print(f"[ssl-data] {pool_name}: found existing local pool -> {path} "
               f"(skipping {hf_id})", flush=True)
         return load_from_disk(path)
+    if cache_only:
+        raise RuntimeError(f"{pool_name}: no local cache on this rank and cache_only=True "
+                           f"(rank 0 did not produce it); not re-downloading from {hf_id}")
 
     last_err = None
     for attempt in range(retries):
         try:
-            print(f"[ssl-data] {pool_name}: no local pool yet -- materializing from "
+            _ssl_data_print(f"[ssl-data] {pool_name}: no local pool yet -- materializing from "
                  f"{hf_id} now (attempt {attempt + 1}/{retries}, up to "
                  f"{cap if cap is not None else 'the entire split'} images; this can "
                  f"take a while the first time).", flush=True)
@@ -2564,18 +2679,40 @@ def _materialize_image_pool(hf_id, cap, pool_name, retries=3, backoff_seconds=60
                                    f"schema against _materialize_image_pool's decode logic")
             os.makedirs(DATA_DIR, exist_ok=True)
             Dataset.from_list(rows).save_to_disk(path)
-            print(f"[ssl-data] {pool_name}: cached {len(rows)} images -> {path}", flush=True)
+            _ssl_data_print(f"[ssl-data] {pool_name}: cached {len(rows)} images -> {path}", flush=True)
             return load_from_disk(path)
         except Exception as e:
             last_err = e
             if attempt < retries - 1:
-                print(f"[ssl-data] {pool_name}: attempt {attempt + 1}/{retries} failed "
+                _ssl_data_print(f"[ssl-data] {pool_name}: attempt {attempt + 1}/{retries} failed "
                      f"({e}); retrying in {backoff_seconds:.0f}s...", flush=True)
                 time.sleep(backoff_seconds)
     raise last_err
 
 
-def _materialize_inaturalist_pool(cap, pool_name, retries=3, backoff_seconds=60.0):
+_SSL_DATA_QUIET = False
+
+
+def _ssl_data_print(*args, **kwargs):
+    """print() for the [ssl-data] messages. Silenced on non-zero ranks (set
+    by SSLImageStream(quiet=True)), so a multi-rank run logs each pool step
+    once from rank 0 instead of once per rank."""
+    if not _SSL_DATA_QUIET:
+        print(*args, **kwargs)
+
+
+def _inat_image_rows(paths):
+    """Yield one {"image": raw-bytes} row per file, opening and closing each
+    before moving on. Used by _materialize_inaturalist_pool's from_generator
+    call; see the fd-exhaustion note there."""
+    for p in paths:
+        with open(p, "rb") as f:
+            raw = f.read()
+        yield {"image": {"bytes": raw, "path": None}}
+
+
+def _materialize_inaturalist_pool(cap, pool_name, retries=3, backoff_seconds=60.0,
+                                  cache_only=False):
     """iNaturalist-2021-mini counterpart to _materialize_image_pool -- same
     cache-once contract and output shape (a local datasets.Dataset with an
     "image" column), but reads from INATURALIST_ROOT's already-extracted
@@ -2592,17 +2729,19 @@ def _materialize_inaturalist_pool(cap, pool_name, retries=3, backoff_seconds=60.
     has directly observed real transient slowness/hiccups on this same
     mounted filesystem. All prints use flush=True -- see
     _materialize_image_pool's identical note."""
-    from datasets import Dataset, load_from_disk
-    from PIL import Image as PILImage
+    from datasets import Dataset, Features, Image, load_from_disk
 
     path = os.path.join(DATA_DIR, pool_name)
     if os.path.isdir(path) and os.listdir(path):
         # See _materialize_image_pool's identical fix -- same silent-success
         # gap that made a mixed cached/live-download run's log look like
         # everything was going online.
-        print(f"[ssl-data] {pool_name}: found existing local pool -> {path} "
+        _ssl_data_print(f"[ssl-data] {pool_name}: found existing local pool -> {path} "
               f"(skipping {INATURALIST_ROOT})", flush=True)
         return load_from_disk(path)
+    if cache_only:
+        raise RuntimeError(f"{pool_name}: no local cache on this rank and cache_only=True "
+                           f"(rank 0 did not produce it)")
 
     if not os.path.isdir(INATURALIST_ROOT):
         raise RuntimeError(
@@ -2614,7 +2753,7 @@ def _materialize_inaturalist_pool(cap, pool_name, retries=3, backoff_seconds=60.
     last_err = None
     for attempt in range(retries):
         try:
-            print(f"[ssl-data] {pool_name}: no local pool yet -- materializing from "
+            _ssl_data_print(f"[ssl-data] {pool_name}: no local pool yet -- materializing from "
                  f"{INATURALIST_ROOT} now (attempt {attempt + 1}/{retries}, up to "
                  f"{cap if cap is not None else 'every'} images found; this can take a "
                  f"while the first time).", flush=True)
@@ -2632,15 +2771,41 @@ def _materialize_inaturalist_pool(cap, pool_name, retries=3, backoff_seconds=60.
             if cap is not None:
                 image_paths = image_paths[:cap]
 
-            rows = [{"image": PILImage.open(p)} for p in image_paths]
+            # Generator, not a list of PIL handles: PILImage.open() is lazy and keeps
+            # a file descriptor open per image, so materializing the whole list at
+            # once exhausted the process fd limit (OSError Errno 24, enc_pre_slurm-4829151).
+            # Here each file is read to bytes and closed before the next one, and the
+            # raw bytes go straight into the Image feature (no decode/re-encode).
             os.makedirs(DATA_DIR, exist_ok=True)
-            Dataset.from_list(rows).save_to_disk(path)
-            print(f"[ssl-data] {pool_name}: cached {len(rows)} images -> {path}", flush=True)
+            # cache_dir=HF_CACHE (scratch). Without it, from_generator writes its
+            # intermediate Arrow cache to ~/.cache/huggingface on the home filesystem,
+            # which is over quota: the job failed with "Errno 122 Disk quota exceeded"
+            # (build_inat_pool_slurm-4830464). The intermediate cache is about the size
+            # of the pool, so peak scratch use during the build is about twice the pool.
+            os.makedirs(HF_CACHE, exist_ok=True)
+            ds = Dataset.from_generator(_inat_image_rows, gen_kwargs={"paths": image_paths},
+                                        features=Features({"image": Image()}), cache_dir=HF_CACHE)
+            ds.save_to_disk(path)
+            # The pool is now saved as its own copy, so drop the intermediate cache to
+            # bring scratch use back to one copy. cleanup_cache_files() keeps the file
+            # this dataset is still using, so remove that file directly after releasing it.
+            gen_files = [f["filename"] for f in ds.cache_files]
+            del ds
+            for gen_file in gen_files:
+                if os.path.isfile(gen_file):
+                    os.remove(gen_file)
+            _ssl_data_print(f"[ssl-data] {pool_name}: cached {len(image_paths)} images -> {path}", flush=True)
             return load_from_disk(path)
         except Exception as e:
             last_err = e
+            # A full or over-quota filesystem will not recover on retry, so stop now
+            # instead of repeating the same failure with backoff.
+            if "Disk quota exceeded" in str(e) or "No space left" in str(e):
+                raise RuntimeError(f"{pool_name}: storage quota or space exhausted while writing "
+                                   f"({e}). Check the quota on the filesystem holding DATA_DIR "
+                                   f"and HF_CACHE, then rerun.") from e
             if attempt < retries - 1:
-                print(f"[ssl-data] {pool_name}: attempt {attempt + 1}/{retries} failed "
+                _ssl_data_print(f"[ssl-data] {pool_name}: attempt {attempt + 1}/{retries} failed "
                      f"({e}); retrying in {backoff_seconds:.0f}s...", flush=True)
                 time.sleep(backoff_seconds)
     raise last_err
@@ -2663,7 +2828,12 @@ class SSLImageStream:
     INATURALIST_ROOT) for what's actually been verified vs. not. Only
     raises if literally every source fails."""
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, cache_only=False, quiet=False):
+        """cache_only: read existing local pools only, never download (non-zero
+        ranks, after rank 0 has built them). quiet: suppress [ssl-data] prints
+        (non-zero ranks). See run_ssl_training's call site."""
+        global _SSL_DATA_QUIET
+        _SSL_DATA_QUIET = quiet
         self.cfg = cfg
         self._iters = {}
         self.fraction = {}
@@ -2671,14 +2841,17 @@ class SSLImageStream:
 
         sources = [
             ("imagenet1k", IMAGENET_HF,
-             lambda: _materialize_image_pool(IMAGENET_HF, cfg["imagenet1k_pool_cap"], "ssl_pool_imagenet1k")),
+             lambda: _materialize_image_pool(IMAGENET_HF, cfg["imagenet1k_pool_cap"], "ssl_pool_imagenet1k",
+                                              cache_only=cache_only)),
             ("imagenet21k", IMAGENET21K_HF,
-             lambda: _materialize_image_pool(IMAGENET21K_HF, cfg["imagenet21k_pool_cap"], "ssl_pool_imagenet21k")),
+             lambda: _materialize_image_pool(IMAGENET21K_HF, cfg["imagenet21k_pool_cap"], "ssl_pool_imagenet21k",
+                                              cache_only=cache_only)),
             ("pass", PASS_HF,
              lambda: _materialize_image_pool(PASS_HF, cfg["pass_pool_cap"], "ssl_pool_pass",
-                                              config_name="default")),
+                                              config_name="default", cache_only=cache_only)),
             ("inaturalist", INATURALIST_ROOT,
-             lambda: _materialize_inaturalist_pool(cfg["inaturalist_pool_cap"], "ssl_pool_inaturalist")),
+             lambda: _materialize_inaturalist_pool(cfg["inaturalist_pool_cap"], "ssl_pool_inaturalist",
+                                                    cache_only=cache_only)),
         ]
         configured = cfg["ssl_source_fractions"]
         succeeded = []
@@ -2689,7 +2862,7 @@ class SSLImageStream:
                 self.counts[source_id] = 0
                 succeeded.append((label, source_id))
             except Exception as e:
-                print(f"[ssl-data] WARNING: could not materialize {label} ({source_id}) ({e}); "
+                _ssl_data_print(f"[ssl-data] WARNING: could not materialize {label} ({source_id}) ({e}); "
                      f"continuing without this source.", flush=True)
 
         if not succeeded:
@@ -2701,7 +2874,7 @@ class SSLImageStream:
         total_weight = sum(configured[label] for label, _ in succeeded)
         for label, source_id in succeeded:
             self.fraction[source_id] = configured[label] / total_weight
-        print(f"[ssl-data] active sources: " +
+        _ssl_data_print(f"[ssl-data] active sources: " +
              ", ".join(f"{label}={self.fraction[source_id]:.2f}" for label, source_id in succeeded),
              flush=True)
 
@@ -2754,27 +2927,73 @@ def _random_resized_crop(img, out_size, scale_range):
     return img.crop((x0, y0, x0 + m, y0 + m)).resize((out_size, out_size))
 
 
+AUGMENT_MODES = ("crop", "light", "dino")
+
+
+def _shift_hue(img, shift):
+    """Rotate the hue of an RGB PIL image by ``shift`` (a fraction of the full hue circle)."""
+    import numpy as np
+    from PIL import Image
+
+    h, s, v = img.convert("HSV").split()
+    arr = (np.asarray(h, dtype="int16") + int(round(shift * 255))) % 256
+    return Image.merge("HSV", (Image.fromarray(arr.astype("uint8")), s, v)).convert("RGB")
+
+
+def augment_view(img, mode, slot="local"):
+    """Appearance augmentation of one already-cropped RGB PIL view, after DINO's recipe, on PIL only (torchvision is not a dependency).
+    mode "crop" returns the view untouched and draws no random numbers, so default runs are bit-for-bit what they were.
+    "light": horizontal flip (p 0.5), brightness / contrast / saturation jitter 0.6 to 1.4 in random order (p 0.8), grayscale (p 0.2).
+    "dino": light + hue shift up to +/-0.1 inside the jitter, Gaussian blur (radius 0.1 to 2.0; p 1.0 on the first global view,
+    0.1 on the second, 0.5 on local views), and solarization (threshold 128, p 0.2) on the second global view only.
+    slot is "global1", "global2" or "local"."""
+    if mode == "crop":
+        return img
+    from PIL import ImageEnhance, ImageFilter, ImageOps
+
+    if random.random() < 0.5:
+        img = ImageOps.mirror(img)
+    if random.random() < 0.8:
+        ops = [ImageEnhance.Brightness, ImageEnhance.Contrast, ImageEnhance.Color]
+        random.shuffle(ops)
+        for op in ops:
+            img = op(img).enhance(random.uniform(0.6, 1.4))
+        if mode == "dino":
+            img = _shift_hue(img, random.uniform(-0.1, 0.1))
+    if random.random() < 0.2:
+        img = ImageOps.grayscale(img).convert("RGB")
+    if mode == "dino":
+        if random.random() < {"global1": 1.0, "global2": 0.1, "local": 0.5}[slot]:
+            img = img.filter(ImageFilter.GaussianBlur(random.uniform(0.1, 2.0)))
+        if slot == "global2" and random.random() < 0.2:
+            img = ImageOps.solarize(img, 128)
+    return img
+
+
 def make_multicrop_batch(images, cfg, global_size_choices=None, local_size_choices=None,
-                         device="cpu"):
+                         device="cpu", augment=None):
     """images: list of PIL images (one training batch). Returns
     (global_crops, local_crops): lists of [B, 3, size, size] tensors, one
     entry per crop slot (``n_global_crops`` + ``n_local_crops``). Each crop
     slot's size is independently sampled from *_size_choices (a single-size
     list for phases 0b-1a/b/c; the mixed-resolution candidate lists from
-    HYPERPARAMS["ssl"] for the 0b-1d high-res adaptation phase)."""
+    HYPERPARAMS["ssl"] for the 0b-1d high-res adaptation phase). ``augment``
+    overrides cfg["augment"] (see ``augment_view``); None uses the config."""
     g_choices = global_size_choices or [cfg["global_crop_size"]]
     l_choices = local_size_choices or [cfg["local_crop_size"]]
+    mode = cfg.get("augment", "crop") if augment is None else augment
 
     global_crops = []
-    for _ in range(cfg["n_global_crops"]):
+    for k in range(cfg["n_global_crops"]):
         size = random.choice(g_choices)
-        crops = [_random_resized_crop(im, size, cfg["global_crop_scale"]) for im in images]
+        slot = "global1" if k == 0 else "global2"
+        crops = [augment_view(_random_resized_crop(im, size, cfg["global_crop_scale"]), mode, slot) for im in images]
         global_crops.append(torch.stack([_load_image_tensor(c, size) for c in crops]).to(device))
 
     local_crops = []
     for _ in range(cfg["n_local_crops"]):
         size = random.choice(l_choices)
-        crops = [_random_resized_crop(im, size, cfg["local_crop_scale"]) for im in images]
+        crops = [augment_view(_random_resized_crop(im, size, cfg["local_crop_scale"]), mode, "local") for im in images]
         local_crops.append(torch.stack([_load_image_tensor(c, size) for c in crops]).to(device))
 
     return global_crops, local_crops
@@ -2786,7 +3005,8 @@ def make_multicrop_batch(images, cfg, global_size_choices=None, local_size_choic
 # the same class serves both (broadcasts over any leading dims).
 # --------------------------------------------------------------------------- #
 class ProjectionHead(nn.Module):
-    def __init__(self, in_dim, hidden_dim, bottleneck_dim, out_dim):
+    def __init__(self, in_dim, hidden_dim, bottleneck_dim, out_dim,
+                 normalize_prototypes=False, logit_scale=1.0):
         super().__init__()
         self.mlp = nn.Sequential(
             nn.Linear(in_dim, hidden_dim), nn.GELU(),
@@ -2794,10 +3014,18 @@ class ProjectionHead(nn.Module):
             nn.Linear(hidden_dim, bottleneck_dim),
         )
         self.last_layer = nn.Linear(bottleneck_dim, out_dim, bias=False)
+        self.normalize_prototypes = normalize_prototypes
+        self.logit_scale = logit_scale
 
     def forward(self, x):
         x = self.mlp(x)
         x = F.normalize(x, dim=-1, p=2)
+        if self.normalize_prototypes:
+            # Cosine logits: each prototype row is unit-norm, so the logit is
+            # bounded by logit_scale. Only the direction of a prototype
+            # matters, so the logits do not depend on its norm (scale-invariant).
+            w = F.normalize(self.last_layer.weight, dim=-1, p=2)
+            return F.linear(x, w) * self.logit_scale
         return self.last_layer(x)
 
 
@@ -2814,6 +3042,8 @@ class VisionSSLWrapper(nn.Module):
         self.dino_head = ProjectionHead(
             d_model, ssl_cfg["head_hidden_dim"], ssl_cfg["head_bottleneck_dim"],
             ssl_cfg["dino_out_dim"],
+            normalize_prototypes=ssl_cfg["dino_normalize_prototypes"],
+            logit_scale=ssl_cfg["dino_logit_scale"],
         )
         self.ibot_head = ProjectionHead(
             d_model, ssl_cfg["head_hidden_dim"], ssl_cfg["head_bottleneck_dim"],
@@ -2836,6 +3066,15 @@ class EMATeacher:
             for p in m.parameters():
                 p.requires_grad_(False)
         self.momentum = momentum
+        # Copy the student's buffers (BatchNorm running_mean / running_var) into the teacher
+        # on every update. update() only EMA'd parameters(), so the teacher's BatchNorm
+        # statistics stayed at their (mean 0, var 1) init for the whole run, while the
+        # student used batch statistics. At init the two CLS features of the SAME image had
+        # cosine 0.20, and the teacher's batch cls_cos was 0.96 against the student's 0.31;
+        # with synced statistics they match (cosine 0.998, 0.307 vs 0.311). That mismatch
+        # is why every teacher target was uniform in every run (CHANGELOG_enc_pre.md,
+        # Round 14). ENC_PRE_TEACHER_BN_SYNC=0 restores the old behavior, for comparison only.
+        self.sync_buffers = os.environ.get("ENC_PRE_TEACHER_BN_SYNC", "1") != "0"
 
     @torch.no_grad()
     def update(self, encoder, dino_head, ibot_head):
@@ -2845,6 +3084,9 @@ class EMATeacher:
         ):
             for tp, sp in zip(teacher_m.parameters(), student_m.parameters()):
                 tp.mul_(m).add_(sp.detach(), alpha=1 - m)
+            if self.sync_buffers:
+                for tb, sb in zip(teacher_m.buffers(), student_m.buffers()):
+                    tb.copy_(sb)
 
     def to(self, device):
         self.encoder.to(device)
@@ -3096,6 +3338,17 @@ def save_ssl_checkpoint(prefix, student, teacher, optimizer, iteration, best_val
 # phases are just which knobs get passed in (see the three phase-runner
 # functions at the bottom of this section).
 # --------------------------------------------------------------------------- #
+def batch_pairwise_cosine(feat):
+    """Mean cosine similarity between every pair of rows of feat (self-pairs excluded).
+    1 means all rows point the same way (collapsed); near 0 means spread out."""
+    f = F.normalize(feat.float(), dim=-1)
+    n = f.size(0)
+    if n < 2:
+        return torch.zeros((), device=feat.device)
+    pair_sum = (f @ f.t()).sum() - f.pow(2).sum()
+    return pair_sum / (n * (n - 1))
+
+
 def ssl_train_step(student, teacher, images, cfg, device, gram_teacher=None):
     global_crops, local_crops = make_multicrop_batch(images, cfg, device=device)
 
@@ -3104,8 +3357,11 @@ def ssl_train_step(student, teacher, images, cfg, device, gram_teacher=None):
         teacher.dino_head.eval()
         teacher.ibot_head.eval()
         teacher_cls_logits, teacher_patch_logits = [], []
+        teacher_cls_feat0 = None
         for gc in global_crops:
             tokens = teacher.encoder(gc, crop_type="global", return_all_tokens=True)
+            if teacher_cls_feat0 is None:
+                teacher_cls_feat0 = tokens[:, 0]   # first global crop, for the feature-collapse metric
             teacher_cls_logits.append(teacher.dino_head(tokens[:, 0]))
             teacher_patch_logits.append(teacher.ibot_head(tokens[:, 1 + NUM_REGISTERS:]))
 
@@ -3133,6 +3389,22 @@ def ssl_train_step(student, teacher, images, cfg, device, gram_teacher=None):
             + cfg["sharpness_weight"] * l_sharpness)
     metrics = {"dino": l_dino.item(), "ibot": l_ibot.item(), "koleo": l_koleo.item(),
               "sharpness": l_sharpness.item()}
+    # Logging only (no gradient, no effect on the loss). These separate the two
+    # candidate causes of the dino plateau: a near-uniform Sinkhorn target
+    # (teacher_ent -> log K, teacher_logit_std small compared with
+    # sinkhorn_epsilon) versus a head whose prototypes have shrunk
+    # (head_row_norm). teacher_ent at log(dino_out_dim)=9.011 means a uniform target.
+    with torch.no_grad():
+        t0 = teacher_cls_logits[0].float()
+        tp0 = sinkhorn_knopp(t0, cfg["sinkhorn_iters"], cfg["sinkhorn_epsilon"])
+        metrics["teacher_ent"] = -(tp0 * (tp0 + 1e-8).log()).sum(dim=-1).mean().item()
+        # Feature-level collapse check: mean pairwise cosine between the batch's teacher CLS
+        # features (first global crop). Near 1 means every image's CLS points the same way,
+        # which would flatten the logits no matter what epsilon is. Read this, not the
+        # logit spread, to see whether the representation is collapsing.
+        metrics["cls_cos"] = batch_pairwise_cosine(teacher_cls_feat0).item()
+        metrics["teacher_logit_std"] = t0.std(dim=-1).mean().item()
+        metrics["head_row_norm"] = student.dino_head.last_layer.weight.norm(dim=-1).mean().item()
 
     if gram_teacher is not None:
         gram_terms = []
@@ -3150,11 +3422,46 @@ def ssl_train_step(student, teacher, images, cfg, device, gram_teacher=None):
     return loss, metrics
 
 
+# The phase whose finished student / teacher each SSL phase starts from (the pipeline runs them in this order).
+SSL_PREDECESSOR = {"vision_gram_anchor": "vision_ssl_pretrain", "vision_hires_adapt": "vision_gram_anchor"}
+
+
+def init_ssl_phase_from_predecessor(phase_name, student, teacher, device, main):
+    """Start `phase_name` from the finished student and teacher of the phase before it (the predecessor's resumable 'wrapper' checkpoint).
+    Returns True when they were loaded, False for the first phase, which has no predecessor.
+
+    A missing predecessor checkpoint is an ERROR (CHANGELOG_enc_pre.md, Round 26): chain_1 of 2026-10-17 found none, printed a warning and
+    trained 45 hours of Gram anchoring and the start of high-resolution adaptation from random weights. Set ENC_PRE_ALLOW_RANDOM_INIT=1 to
+    get the old behaviour (a warning and a random start), for experiments that really want it. Every rank looks at the same shared file, so
+    every rank raises together."""
+    prev_phase = SSL_PREDECESSOR.get(phase_name)
+    if not prev_phase:
+        return False
+    prev_ckpt = find_weights(f"{prev_phase}_wrapper", "latest")
+    if prev_ckpt:
+        prev_blob = torch.load(prev_ckpt, map_location=device)
+        student.load_state_dict(prev_blob["student_state"])
+        teacher.load_state_dicts(prev_blob["teacher_state"])
+        if main:
+            print(f"[ssl] {phase_name} initialised from '{prev_phase}' checkpoint {os.path.basename(prev_ckpt)}")
+        return True
+    if os.environ.get("ENC_PRE_ALLOW_RANDOM_INIT") == "1":
+        if main:
+            print(f"[ssl] WARNING: no '{prev_phase}' checkpoint found; {phase_name} starting from a random-init student/teacher "
+                  f"(ENC_PRE_ALLOW_RANDOM_INIT=1)")
+        return False
+    raise RuntimeError(
+        f"{phase_name} starts from the finished '{prev_phase}' phase, but no '{prev_phase}_wrapper' checkpoint was found in {WEIGHTS_DIR}. "
+        f"Starting from random weights would waste the whole phase. Restore the wrapper checkpoint (for example from a backup) and make "
+        f"sure '{prev_phase}' is not listed as complete before it has been rerun, or set ENC_PRE_ALLOW_RANDOM_INIT=1 to start from random "
+        f"weights on purpose.")
+
+
 def run_ssl_training(device, phase_name, target_iters, use_gram=False,
                      global_size_choices=None, local_size_choices=None,
                      gram_update_every=None, rank=0, world_size=1):
     from dist_utils import (barrier, broadcast_parameters, is_main_process,
-                            rank0_first, sync_gradients)
+                            sync_gradients)
 
     is_distributed = world_size > 1
     main = is_main_process(rank)
@@ -3162,17 +3469,27 @@ def run_ssl_training(device, phase_name, target_iters, use_gram=False,
     d_model = HYPERPARAMS["global"]["d_model"]
 
     # SSLImageStream's __init__ materializes each image source to a local,
-    # shared on-disk pool on first use (see _materialize_image_pool) --
-    # rank0_first avoids every rank racing to populate that cache
-    # concurrently (see its docstring); every rank after the first gets a
-    # cheap local load_from_disk instead of its own redundant download.
-    # Unlike train_encoder's epoch-bounded dataset, there's no exact
-    # per-rank shard of the pool to compute: each rank's own independent
-    # process-level randomness already makes their draws differ, which is
-    # all data parallelism needs here (some overlap across ranks is
-    # harmless for continuous SSL pretraining, unlike the exact
-    # non-overlapping epoch coverage train_encoder needs).
-    stream = rank0_first(rank, world_size, SSLImageStream, ssl_cfg)
+    # shared on-disk pool on first use (see _materialize_image_pool). Rank 0
+    # alone does that work; the barrier makes every other rank wait until the
+    # pools exist. Other ranks then build their stream in cache_only mode:
+    # they read the local pools and never call the network. Before this change
+    # rank0_first re-ran the full constructor on every rank, so a source rank 0
+    # failed to materialize (no cache written) was retried by all ranks at once
+    # -- the same HF stream that was already throttling (HTTP 429).
+    # The source set is the same on every rank because it is decided by rank 0
+    # and recorded on disk; a non-zero rank only keeps sources whose cache exists.
+    # Unlike train_encoder's epoch-bounded dataset, there's no exact per-rank shard
+    # of the pool to compute: each rank's own independent process-level randomness
+    # already makes their draws differ, which is all data parallelism needs here.
+    if world_size <= 1:
+        stream = SSLImageStream(ssl_cfg)
+    else:
+        if main:
+            stream = SSLImageStream(ssl_cfg)
+        barrier(True)
+        if not main:
+            stream = SSLImageStream(ssl_cfg, cache_only=True, quiet=True)
+        barrier(True)
 
     student = VisionSSLWrapper(d_model, ssl_cfg).to(device)
     optimizer = torch.optim.AdamW(
@@ -3181,9 +3498,16 @@ def run_ssl_training(device, phase_name, target_iters, use_gram=False,
     teacher = EMATeacher(student.encoder, student.dino_head, student.ibot_head,
                          ssl_cfg["teacher_momentum"]).to(device)
 
+    # Decay is opt-in (ENC_PRE_LR_DECAY, default "none" = the constant schedule above) and only applies to the first SSL phase.
+    lr_decay = ssl_cfg["lr_decay"] if phase_name == "vision_ssl_pretrain" else "none"
+    lr_decay_end = ssl_cfg["lr_decay_end"] or target_iters
+    check_lr_decay(lr_decay, ssl_cfg["lr_decay_start"], lr_decay_end)
+    if ssl_cfg["augment"] not in AUGMENT_MODES:
+        raise ValueError(f"ENC_PRE_AUGMENT must be one of {AUGMENT_MODES}, got {ssl_cfg['augment']!r}")
+
     def lr_scale(step):
-        w = ssl_cfg["warmup_steps"]
-        return (step + 1) / w if w > 0 and step < w else 1.0
+        return ssl_lr_scale(step, ssl_cfg["warmup_steps"], lr_decay, ssl_cfg["lr_decay_start"], lr_decay_end,
+                            ssl_cfg["lr_min_scale"])
 
     # Constant LR after warmup (no decay schedule at all): DINOv3 drops all
     # parameter scheduling for the SSL phases specifically so training can be
@@ -3208,22 +3532,7 @@ def run_ssl_training(device, phase_name, target_iters, use_gram=False,
         if main:
             print(f"[resume] {phase_name}: {os.path.basename(resume)} -> iteration {iteration}")
     else:
-        prev_phase = {"vision_gram_anchor": "vision_ssl_pretrain",
-                      "vision_hires_adapt": "vision_gram_anchor"}.get(phase_name)
-        prev_loaded = False
-        if prev_phase:
-            prev_ckpt = find_weights(f"{prev_phase}_wrapper", "latest")
-            if prev_ckpt:
-                prev_blob = torch.load(prev_ckpt, map_location=device)
-                student.load_state_dict(prev_blob["student_state"])
-                teacher.load_state_dicts(prev_blob["teacher_state"])
-                prev_loaded = True
-                if main:
-                    print(f"[ssl] {phase_name} initialised from '{prev_phase}' "
-                          f"checkpoint {os.path.basename(prev_ckpt)}")
-            elif main:
-                print(f"[ssl] WARNING: no '{prev_phase}' checkpoint found; "
-                      f"{phase_name} starting from a random-init student/teacher")
+        prev_loaded = init_ssl_phase_from_predecessor(phase_name, student, teacher, device, main)
         if not prev_loaded and is_distributed:
             broadcast_parameters(student.parameters(), src=0)
             broadcast_parameters(teacher.encoder.parameters(), src=0)
@@ -3249,11 +3558,40 @@ def run_ssl_training(device, phase_name, target_iters, use_gram=False,
     ckpt_every = ssl_cfg["checkpoint_every"]
     eval_every = ssl_cfg["eval_every"]
 
+    if main:
+        print(f"[ssl] {phase_name}: lr_decay={lr_decay}"
+              + (f" (start {ssl_cfg['lr_decay_start']}, end {lr_decay_end}, min scale {ssl_cfg['lr_min_scale']})"
+                 if lr_decay != "none" else "")
+              + f", augment={ssl_cfg['augment']}; lr scale at iteration {iteration} = {lr_scale(iteration):.4f} "
+                f"(lr {ssl_cfg['lr'] * lr_scale(iteration):.3e})", flush=True)
+
     student.train()
+    # Feature-collapse reading before any update (see CHANGELOG_enc_pre.md, Round 13).
+    # Read-only: one batch, no gradient, no optimizer state touched.
+    if main:
+        was_training = teacher.encoder.training
+        teacher.encoder.eval()
+        with torch.no_grad():
+            _imgs = stream.next_batch(ssl_cfg["batch_size"])
+            # Plain crops whatever ENC_PRE_AUGMENT says, so this reading stays comparable to the earlier runs' cls_cos.
+            _global, _ = make_multicrop_batch(_imgs, ssl_cfg, device=device, augment="crop")
+            _tok = teacher.encoder(_global[0], crop_type="global", return_all_tokens=True)
+            _cos0 = batch_pairwise_cosine(_tok[:, 0]).item()
+        teacher.encoder.train(was_training)
+        print(f"[ssl] {phase_name} teacher cls_cos at start (iter {iteration}, before the first "
+              f"BatchNorm sync): {_cos0:.4f}", flush=True)
+
     while iteration < target_iters:
         images = stream.next_batch(ssl_cfg["batch_size"])
         loss, metrics = ssl_train_step(student, teacher, images, ssl_cfg, device,
                                        gram_teacher=gram_teacher)
+        # Stop on a non-finite loss before any backward pass, optimizer step, or
+        # checkpoint. The eps=0.01 arm (job 4831311) went NaN between iterations 600 and 750
+        # and kept running to 5000, saving NaN weights, and the job still reported success.
+        if not torch.isfinite(loss).all():
+            raise RuntimeError(
+                f"[ssl] non-finite loss at iter {iteration} ({phase_name}); metrics={metrics}. "
+                f"Stopping before any update or checkpoint, so the last finite checkpoint stays usable.")
         optimizer.zero_grad()
         loss.backward()
         sync_gradients(student.parameters(), world_size)
@@ -3287,13 +3625,17 @@ def run_ssl_training(device, phase_name, target_iters, use_gram=False,
                 print(f"[ssl] saved Gram-teacher candidate at iteration {iteration} -> {cand_path}")
 
         if main and (iteration % eval_every == 0 or iteration == target_iters):
-            out_path = os.path.join(DATA_DIR, f"{phase_name}_patch_similarity_iter{iteration}.png")
+            # Written under the run directory when one is set. Arms used to write to the
+            # shared DATA_DIR under the same names, so they overwrote each other.
+            vis_dir = RUN_DIR or DATA_DIR
+            os.makedirs(vis_dir, exist_ok=True)
+            out_path = os.path.join(vis_dir, f"{phase_name}_patch_similarity_iter{iteration}.png")
             visualize_patch_similarity(teacher, images, device, out_path)
             counts, total = stream.summary()
-            print(f"[ssl-data] {phase_name}: {total} images drawn so far this run")
+            _ssl_data_print(f"[ssl-data] {phase_name}: {total} images drawn so far this run")
             for hf_id, n in counts.items():
                 pct = 100.0 * n / max(1, total)
-                print(f"[ssl-data]   {hf_id}: {n} ({pct:.1f}%)")
+                _ssl_data_print(f"[ssl-data]   {hf_id}: {n} ({pct:.1f}%)")
 
     barrier(is_distributed)
     if not main:
@@ -3318,7 +3660,8 @@ def run_ssl_pretrain_phase(device, rank=0, world_size=1):
                      rank=rank, world_size=world_size)
     proceed = ssl_cfg["proceed_to_gram_anchoring"]
     if proceed and is_main_process(rank):
-        _drop_wrapper_files("vision_ssl_pretrain_wrapper")
+        # The pretraining's wrapper stays: Gram anchoring starts from it, and is the one that removes it once it has finished (Round 26;
+        # deleting it here made chain_1 start Gram anchoring from random weights).
         best = find_weights("vision_ssl_pretrain_encoder", "best")
         latest = find_weights("vision_ssl_pretrain_encoder", "latest")
         print(f"[optimal weights] vision_ssl_pretrain_encoder -> {best or latest}")
@@ -3338,7 +3681,8 @@ def run_gram_anchoring_phase(device, rank=0, world_size=1):
     )
     if not is_main_process(rank):
         return
-    _drop_wrapper_files("vision_gram_anchor_wrapper")
+    # Finished: the pretraining wrapper it started from is no longer needed. Its own wrapper stays for high-resolution adaptation.
+    _drop_wrapper_files("vision_ssl_pretrain_wrapper")
     best = find_weights("vision_gram_anchor_encoder", "best")
     latest = find_weights("vision_gram_anchor_encoder", "latest")
     print(f"[optimal weights] vision_gram_anchor_encoder -> {best or latest}")
@@ -3367,6 +3711,7 @@ def run_hires_adaptation_phase(device, rank=0, world_size=1):
     )
     if not is_main_process(rank):
         return
+    _drop_wrapper_files("vision_gram_anchor_wrapper")      # consumed; the last phase has no successor, so its own goes too
     _drop_wrapper_files("vision_hires_adapt_wrapper")
     best = find_weights("vision_hires_adapt_encoder", "best")
     latest = find_weights("vision_hires_adapt_encoder", "latest")
@@ -3745,9 +4090,17 @@ def run_stages(args, device, rank=0, world_size=1):
     is_distributed = world_size > 1
     main = is_main_process(rank)
     progress = load_progress()
+    stop_after = os.environ.get("ENC_PRE_STOP_AFTER") or None
+    stop_before_stage(STAGES[0], stop_after, [])          # validates the name before any long work
     for stage in STAGES:
         if stage in progress["completed"]:
             continue
+
+        if stop_before_stage(stage, stop_after, load_progress()["completed"]):
+            if main:
+                print(f"\n*** ENC_PRE_STOP_AFTER={stop_after} is complete; not starting '{stage}'. ***")
+            barrier(is_distributed)
+            return
 
         if main:
             init_wandb(args.wandb_key, stage)

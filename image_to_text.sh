@@ -1,5 +1,4 @@
 #!/bin/bash
-#SBATCH --mail-user=surata@rpi.edu
 #SBATCH --mail-type=end,fail
 #SBATCH --job-name=image_to_text_training
 #SBATCH --output=image_to_text_slurm-%A.%a.out
@@ -10,11 +9,15 @@
 #SBATCH --qos=dcs-48hr
 
 # --- User-configurable ---
-PROJECT_DIR="/gpfs/u/home/ENMM/ENMMsrtk/barn/mul_research"
+# >>> secrets (load_secrets.sh)
+# Credentials, the job-notification address and the cluster paths come from secrets.env (untracked; copy secrets.env.example). Submit from the project folder.
+. "${SLURM_SUBMIT_DIR:-$PWD}/load_secrets.sh" 2>/dev/null || true
+PROJECT_DIR="${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}"
+# <<< secrets
 PYTHON_SCRIPT_NAME="image_to_text.py"
 VENV_NAME="mulEnv"
-HF_TOKEN="_"
-WANDB_API_KEY="_"
+HF_TOKEN="${HF_TOKEN:-_}"                    # "_" = no token (the Python side then skips the Hub login)
+WANDB_API_KEY="${WANDB_API_KEY:-_}"          # "_" = Weights & Biases logging off
 
 # The staged pipeline (tune -> train) stops after the tuning stage for
 # review; just resubmit this job to continue. Progress is tracked on
@@ -22,13 +25,13 @@ WANDB_API_KEY="_"
 # text encoder (enc_pre.py's text_train stage) AND a frozen vision encoder
 # (enc_pre.py's image_train stage) already present in the shared weights/
 # directory -- if either is missing it falls back to a randomly initialised
-# encoder for that modality, with a warning. Run this *after* text_to_text.py,
+# encoder for that modality, with a warning. Run this *after* training_scripts/text_to_text.py,
 # once both frozen encoders it depends on exist.
 
 # --- Sanity Checks ---
 if [ -z "$HF_TOKEN" ]; then
     echo "Error: Hugging Face token not provided."
-    echo "Usage: sbatch $0 YOUR_HF_TOKEN"
+    echo "Put HF_TOKEN in secrets.env (copy secrets.env.example) or export it, then run: sbatch $0"
     exit 1
 fi
 
@@ -56,7 +59,7 @@ export WANDB_CORE=false
 
 export OMP_NUM_THREADS=4
 
-ENV_BIN="/gpfs/u/home/ENMM/ENMMsrtk/barn/miniconda3/envs/$VENV_NAME/bin"
+ENV_BIN="${CONDA_ENVS:?CONDA_ENVS is not set (copy secrets.env.example to secrets.env)}/$VENV_NAME/bin"
 export PATH="$ENV_BIN:$PATH"
 
 # Verify Python and pip are from the venv
@@ -74,13 +77,18 @@ cd "$PROJECT_DIR"
 
 # --- Networking / HF settings ---
 export HF_HUB_HTTP_TIMEOUT=300
+# Checkpoint guards (CHANGELOG_text_to_text.md Round 36; the f1 run of text_to_text lost 18 hours to checkpoint writes that failed silently): the job stops at
+# the 3rd checkpoint save in a row that fails, and writes and deletes 12 GB in weights/ before training to see a full quota in the first minute.
+# IMG2T_CKPT_MAX_FAILS=0 / IMG2T_CKPT_PREFLIGHT_GB=0 switch them off.
+export IMG2T_CKPT_MAX_FAILS="${IMG2T_CKPT_MAX_FAILS:-3}"
+export IMG2T_CKPT_PREFLIGHT_GB="${IMG2T_CKPT_PREFLIGHT_GB:-12}"
 export REQUESTS_TIMEOUT=300
 # Matches image_to_text.py's own HF_CACHE (= DATA_DIR/hf_cache, always
 # passed explicitly as cache_dir= to every load_dataset() call, so these
 # env vars don't change any code behavior) -- set here purely so a manual
 # `huggingface-cli download` from a login node lands in the same place the
 # training job already looks.
-export HF_HOME="/gpfs/u/home/ENMM/ENMMsrtk/scratch/image_to_text_data/hf_cache"
+export HF_HOME="${CLUSTER_SCRATCH:?CLUSTER_SCRATCH is not set (copy secrets.env.example to secrets.env)}/image_to_text_data/hf_cache"
 export HF_DATASETS_CACHE="$HF_HOME"
 
 # --- One-time dataset preparation ---

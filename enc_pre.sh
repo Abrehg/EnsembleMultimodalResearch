@@ -1,5 +1,4 @@
 #!/bin/bash
-#SBATCH --mail-user=surata@rpi.edu
 #SBATCH --mail-type=end,fail
 #SBATCH --job-name=multi_encode_training
 #SBATCH --output=enc_pre_slurm-%A.%a.out
@@ -10,11 +9,13 @@
 #SBATCH --qos=dcs-48hr
 
 # --- User-configurable ---
-PROJECT_DIR="/gpfs/u/home/ENMM/ENMMsrtk/barn/mul_research"
+# >>> secrets (load_secrets.sh)
+# Credentials, the job-notification address and the cluster paths come from secrets.env (untracked; copy secrets.env.example). Submit from the project folder.
+. "${SLURM_SUBMIT_DIR:-$PWD}/load_secrets.sh" 2>/dev/null || true
+PROJECT_DIR="${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}"
+# <<< secrets
 PYTHON_SCRIPT_NAME="enc_pre.py"
 VENV_NAME="mulEnv"
-HF_TOKEN="_"
-WANDB_API_KEY="_"
 
 # The staged pipeline (text_tune -> text_train -> vision_ssl_pretrain ->
 # vision_gram_anchor -> vision_hires_adapt -> image_tune -> image_train)
@@ -23,10 +24,20 @@ WANDB_API_KEY="_"
 # for review; just resubmit this job to continue. Progress is tracked on
 # scratch, so finished stages are skipped.
 
+# --- Image stages on the finished vision SSL encoders (CHANGELOG_enc_pre.md, Round 27) ---
+# The encoder chain (submit_encoder_chain.sh) ran in its own run directory. To continue THIS main run with image_tune / image_train:
+#   DRY_RUN=1 ./adopt_encoder_run.sh ; ./adopt_encoder_run.sh   (login node) copies the chain's three vision encoders into weights/ and lists the
+#                                       vision stages as complete in enc_pre_progress.json (without it a main-run job would restart the SSL
+#                                       pretraining from scratch)
+#   ENC_PRE_STRICT_INIT=1 sbatch --nodes=1 --gres=gpu:1 --time=12:00:00 enc_pre.sh   # image_tune: the Optuna search is single-process, one GPU is enough;
+#                                       builds the five image tasks' data on first use (can take hours) and stops for review
+#   ENC_PRE_STRICT_INIT=1 sbatch enc_pre.sh                                         # image_train on all 5 nodes, after reviewing the tuning result
+# ENC_PRE_STRICT_INIT=1 makes a missing text encoder or a missing SSL encoder an error; without it the stage only warns and runs on random weights.
+
 # --- Sanity Checks ---
 if [ -z "$HF_TOKEN" ]; then
     echo "Error: Hugging Face token not provided."
-    echo "Usage: sbatch $0 YOUR_HF_TOKEN"
+    echo "Put HF_TOKEN in secrets.env (copy secrets.env.example) or export it, then run: sbatch $0"
     exit 1
 fi
 
@@ -54,7 +65,7 @@ export WANDB_CORE=false
 
 export OMP_NUM_THREADS=4
 
-ENV_BIN="/gpfs/u/home/ENMM/ENMMsrtk/barn/miniconda3/envs/$VENV_NAME/bin"
+ENV_BIN="${CONDA_ENVS:?CONDA_ENVS is not set (copy secrets.env.example to secrets.env)}/$VENV_NAME/bin"
 export PATH="$ENV_BIN:$PATH"
 
 # Verify Python and pip are from the venv
@@ -72,7 +83,7 @@ export REQUESTS_TIMEOUT=300
 # don't change any code behavior) -- set here purely so a manual
 # `huggingface-cli download` from a login node lands in the same place the
 # training job already looks.
-export HF_HOME="/gpfs/u/home/ENMM/ENMMsrtk/scratch/enc_pre_data/hf_cache"
+export HF_HOME="${CLUSTER_SCRATCH:?CLUSTER_SCRATCH is not set (copy secrets.env.example to secrets.env)}/enc_pre_data/hf_cache"
 export HF_DATASETS_CACHE="$HF_HOME"
 
 # --- One-time dataset preparation ---
@@ -95,7 +106,7 @@ python "$PYTHON_SCRIPT_PATH" \
 # hardcoded number, so they can't drift out of sync with the #SBATCH lines
 # above. Multi-node needs a real rendezvous (srun + torchrun's c10d
 # backend, MASTER_ADDR resolved from the node list) -- --standalone only
-# covers the single-node case (see text_to_text.sh's identical block --
+# covers the single-node case (see training_scripts/text_to_text.sh's identical block --
 # this one was missing here even after --nodes was bumped to 10, which
 # silently left 9 of the 10 allocated nodes completely idle).
 NNODES="${SLURM_NNODES:-1}"
@@ -132,3 +143,4 @@ else
 fi
 
 echo "Job finished."
+exit $EXIT_CODE   # so SLURM records a failed run as failed (job dependencies and the fail mail rely on it)

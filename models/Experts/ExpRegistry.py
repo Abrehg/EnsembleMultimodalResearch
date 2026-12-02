@@ -51,6 +51,8 @@ class ExpertRegistry(nn.Module):
         super().__init__()
         self.route_dim = route_dim
         self.compare_fn = compare_fn or compare
+        # Optional callable run at the end of load_weights (Logic.FixedSequenceRouter uses it to put its constant embeddings back).
+        self.after_load = None
 
         self._embeddings = nn.ParameterList()
         self._name_to_idx: dict[str, int] = {}
@@ -185,7 +187,9 @@ class ExpertRegistry(nn.Module):
             raise ValueError(f"Expert '{name}' is not registered.")
 
         idx = self._name_to_idx[name]
-        del self._embeddings[idx]
+        # nn.ParameterList has no __delitem__ (the old `del self._embeddings[idx]` raised AttributeError, so remove_expert never worked):
+        # rebuild the list from the same Parameter objects without the removed one.
+        self._embeddings = nn.ParameterList([p for i, p in enumerate(self._embeddings) if i != idx])
         del self.experts[name]
 
         self._name_to_idx.clear()
@@ -326,6 +330,8 @@ class ExpertRegistry(nn.Module):
 
         status = "strict" if strict else "partial"
         print(f"Loaded registry weights ({status}) from {filepath}")
+        if self.after_load is not None:
+            self.after_load()
 
         if not strict:
             if missing:

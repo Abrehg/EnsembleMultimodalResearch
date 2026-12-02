@@ -98,6 +98,19 @@ identical to the other two *_to_text.py scripts -- see self_correct_step.
 
 At the end of training the script prints the located best ``img2t_text_output``
 file explicitly.
+
+Opt-in options (CHANGELOG_image_to_text.md Round 2, CHANGELOG_img2t_data.md; with none of them set the script behaves as described above)
+------------------------------------------------------------------------------------------------------------------------------------------
+    IMG2T_INIT_PREFIX=ocr2t   start combine, router and the expert registry (the text_output decoder) from the weights of an earlier stage instead of a
+                              random start: `<prefix>_combine`, `_router`, `_expert_registry` (best, else latest). Used while no img2t_* weights exist (a
+                              resume uses its own). The stage-0 winner decoder configuration is applied first so the decoder has the shape of those weights
+                              (IMG2T_IGNORE_STAGE0_CONFIG=1 skips it), the learning rate is tuned in WARM_START_LR_RANGE, and the text layer (text_escape.py)
+                              follows the marker of the starting weights, exactly as in ocr_to_text.py. `combine` has no per-modality parameters, so the OCR
+                              stage's combine accepts this stage's vision tokens; the vision encoder stays the frozen image_train checkpoint.
+    IMG2T_SOURCES=a,b,c       the extended data path (img2t_data.py): clevr, clevr_math, gqa, vqav2, textvqa, chartqa, geoqa, each image stored once, with
+    IMG2T_CAP, IMG2T_VAL_CAP, IMG2T_MAX_SIDE   a per-source cap chosen by image group (at most 75 % of a source's training split), official validation
+                              splits, reward = exact match / VQA accuracy / relaxed accuracy per source. Unset: the five-source path above.
+The model's input size (HYPERPARAMS["global"]["image_size"]) is a separate setting and is not changed by any of these.
 """
 
 import argparse
@@ -115,6 +128,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+import img2t_data          # the extended data options (CHANGELOG_img2t_data.md); stdlib at import
+import text_escape         # the reversible unknown-token layer (CHANGELOG_text_escape.md); stdlib only
+
 # --------------------------------------------------------------------------- #
 # Paths
 # --------------------------------------------------------------------------- #
@@ -128,15 +144,18 @@ if MODELS_DIR not in sys.path:
 # DB, stage progress, trained weights -- lives under the project directory
 # on barn instead, since scratch filesystems are periodically purged and
 # losing any of these would silently reset an in-progress pipeline.
-SCRATCH_DIR = "/gpfs/u/home/ENMM/ENMMsrtk/scratch/"
+# IMG2T_SCRATCH_DIR / IMG2T_STATE_DIR / IMG2T_WEIGHTS_DIR move the dataset, the progress and study files, and the weights (mock runs; the same variables
+# as ocr_to_text.py's OCR2T_*). Unset, the paths are the ones below.
+SCRATCH_DIR = os.environ.get("IMG2T_SCRATCH_DIR") or os.path.join(os.environ.get("CLUSTER_SCRATCH") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "scratch"), "")
+STATE_DIR = os.environ.get("IMG2T_STATE_DIR", PROJECT_DIR)
 DATA_DIR = os.path.join(SCRATCH_DIR, "image_to_text_data")
-STUDY_DIR = os.path.join(PROJECT_DIR, "studies", "image_to_text")
+STUDY_DIR = os.path.join(STATE_DIR, "studies", "image_to_text")
 # All weight files -- including the resumable "_wrapper" checkpoints --
 # live here on barn, never on scratch. scratch is reserved strictly for
 # datasets/HF cache. Shared with enc_pre.py / text_to_text.py / ocr_to_text.py.
-WEIGHTS_DIR = os.path.join(PROJECT_DIR, "weights")
+WEIGHTS_DIR = os.environ.get("IMG2T_WEIGHTS_DIR", os.path.join(PROJECT_DIR, "weights"))
 HF_CACHE = os.path.join(DATA_DIR, "hf_cache")
-PROGRESS_PATH = os.path.join(PROJECT_DIR, "image_to_text_progress.json")
+PROGRESS_PATH = os.path.join(STATE_DIR, "image_to_text_progress.json")
 
 COMPILED_DIR = os.path.join(DATA_DIR, "compiled")
 TRAIN_DIR = os.path.join(DATA_DIR, "train")
@@ -257,6 +276,65 @@ HYPERPARAMS = {
 }
 
 STAGES = ["tune", "train"]
+WARM_START_LR_RANGE = (2e-5, 3e-4)        # the tuning range of the learning rate when IMG2T_INIT_PREFIX is set
+
+
+# =========================================================================== #
+# Opt-in options (CHANGELOG_image_to_text.md, Round 2). Every one is off unless its environment variable is set.
+# =========================================================================== #
+INIT_PREFIX = os.environ.get("IMG2T_INIT_PREFIX") or None
+OWN_PREFIX = "img2t"          # this stage's weights are img2t_*; its text-layer marker is img2t_text_escape.json
+
+
+def _parse_switch01(name, raw):
+    """False when unset or 0, True for 1; anything else raises (a typo must not silently leave an option off)."""
+    text = (raw or "").strip()
+    if text in ("", "0"):
+        return False
+    if text == "1":
+        return True
+    raise ValueError(f"{name} must be 0 or 1, got {raw!r}")
+
+
+# IMG2T_FULL_RES=1: the model sees every image at its own size and aspect ratio (the encoder pads to a patch multiple and uses axial RoPE, so any height and
+# width works; the squash to HYPERPARAMS["global"]["image_size"] x image_size is skipped). Images whose longest side is above IMG2T_FULL_RES_MAX_SIDE (default
+# 1024, the same as the data build's IMG2T_MAX_SIDE) are scaled down to it, keeping the aspect ratio, so a rare huge image cannot exhaust the GPU. Default off.
+FULL_RES = _parse_switch01("IMG2T_FULL_RES", os.environ.get("IMG2T_FULL_RES"))
+_side = (os.environ.get("IMG2T_FULL_RES_MAX_SIDE") or "").strip()
+FULL_RES_MAX_SIDE = int(_side) if _side else 1024
+if FULL_RES_MAX_SIDE < 64:
+    raise ValueError(f"IMG2T_FULL_RES_MAX_SIDE must be at least 64, got {_side!r}")
+if _side and not FULL_RES:
+    raise ValueError("IMG2T_FULL_RES_MAX_SIDE set without IMG2T_FULL_RES=1 (it would be silently ignored)")
+DATA_MODE = img2t_data.parse_mode(os.environ, HYPERPARAMS["global"]["seed"])       # None unless IMG2T_SOURCES is set
+EXT_MODE = DATA_MODE is not None
+EXT_DIR = None
+if EXT_MODE:
+    # a folder of its own per combination of options (the default folders stay as they were); TRAIN_DIR / VAL_DIR are then not folders of their own:
+    # load_rows reads the split's name from their last component
+    EXT_DIR = os.path.join(DATA_DIR, img2t_data.data_slug(DATA_MODE))
+    TRAIN_DIR = os.path.join(EXT_DIR, "train")
+    VAL_DIR = os.path.join(EXT_DIR, "val")
+
+
+def apply_stage0_winner_env(path=None, env=None):
+    """Set the environment of stage 0's winning decoder configuration (screen_stage0.py writes stage0_winner.json) before the model is built, so the
+    decoder has the same parameters as the weights this script starts from (FFN gate, scaled embedding init, logit cap, ...). The same function as
+    ocr_to_text.py's. IMG2T_IGNORE_STAGE0_CONFIG=1 skips it."""
+    env = os.environ if env is None else env
+    path = path or os.path.join(PROJECT_DIR, "stage0_winner.json")
+    if env.get("IMG2T_IGNORE_STAGE0_CONFIG", "0") == "1" or not os.path.isfile(path):
+        return None
+    with open(path) as f:
+        winner = json.load(f)
+    for k, v in winner.get("config_env", {}).items():
+        if v is not None:
+            env[k] = str(v)
+    return winner
+
+
+if INIT_PREFIX:
+    apply_stage0_winner_env()          # before any model is built
 
 
 # --------------------------------------------------------------------------- #
@@ -371,6 +449,29 @@ def find_weights(component, tag):
     return min(files, key=key) if tag == "best" else max(files, key=key)
 
 
+def _is_schema_mismatch(e):
+    """A state-dict that does not match the current architecture (missing or unexpected keys): normal and recoverable, never damage."""
+    msg = str(e)
+    return ("Missing key(s) in state_dict" in msg or "Unexpected key(s) in state_dict" in msg
+            or "Expert name/order mismatch" in msg)
+
+
+def _load_tolerant(module, path, device):
+    """module.load_weights(path); on a pure schema mismatch a retry with strict=False (matching keys load, new parameters keep their fresh
+    initialisation). Any other error is raised. Used for the weights of ANOTHER stage (IMG2T_INIT_PREFIX): such a file is never deleted here."""
+    try:
+        return module.load_weights(path, map_location=device)
+    except Exception as e:
+        if not _is_schema_mismatch(e):
+            raise
+        print(f"[img2t] {os.path.basename(path)}'s schema does not match the current architecture ({str(e)[:160]}); retrying with strict=False")
+        return module.load_weights(path, map_location=device, strict=False)
+
+
+def _find_best_or_latest(component):
+    return find_weights(component, "best") or find_weights(component, "latest")
+
+
 def _load_weights_with_fallback(module, component, device):
     """Try 'latest' then 'best' for this component, loading into ``module``
     via its own ``load_weights``. Corrupt files are deleted as they're
@@ -475,6 +576,79 @@ def _atomic_torch_save(obj, path, retries=3, backoff_seconds=5.0):
     raise last_err
 
 
+# IMG2T_CKPT_MAX_FAILS=n (default 0 = off, as before) and IMG2T_CKPT_PREFLIGHT_GB=g (default 0 = off): the checkpoint guards of text_to_text.py
+# (CHANGELOG_text_to_text.md Round 31) for this stage. save_checkpoint swallows a save that fails after its own retries, so a full disk or an
+# exhausted quota is survived silently: the f1 run of text_to_text trained 12 epochs over 18 hours and kept nothing after its first checkpoint.
+# With n > 0 the n-th CONSECUTIVE failed save raises; with g > 0, rank 0 writes and deletes g GB in the weights folder before training so a
+# folder that cannot hold a checkpoint stops the job in its first minute (statvfs does not show a GPFS quota; real bytes do). Independent of both,
+# a stage whose LAST save failed is not completed: its files on disk are older than the end of training.
+def _parse_nonneg_number(name, raw, integer=False):
+    raw = (raw or "").strip()
+    if not raw:
+        return 0
+    kind = "integer" if integer else "number"
+    try:
+        val = int(raw) if integer else float(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a non-negative {kind}, got {raw!r}")
+    if val < 0:
+        raise ValueError(f"{name} must be a non-negative {kind}, got {raw!r}")
+    return val
+
+
+CKPT_MAX_FAILS = _parse_nonneg_number("IMG2T_CKPT_MAX_FAILS", os.environ.get("IMG2T_CKPT_MAX_FAILS"), integer=True)
+CKPT_PREFLIGHT_GB = _parse_nonneg_number("IMG2T_CKPT_PREFLIGHT_GB", os.environ.get("IMG2T_CKPT_PREFLIGHT_GB"))
+CKPT_STATE = {"consecutive": 0, "total": 0}       # this process's save_checkpoint calls: failures in a row since the last success, and in all
+
+
+def checkpoint_space_preflight(directory, gigabytes, chunk_mb=256):
+    """Write `gigabytes` GB of zeros into `directory` (fsynced, then deleted); a RuntimeError names the cause when the filesystem cannot take them."""
+    if not gigabytes:
+        return
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, f".ckpt_preflight_{os.getpid()}.tmp")
+    chunk = b"\0" * (chunk_mb * 1024 * 1024)
+    n_chunks = max(1, int(gigabytes * 1024 / chunk_mb))
+    try:
+        with open(path, "wb") as f:
+            for _ in range(n_chunks):
+                f.write(chunk)
+            f.flush()
+            os.fsync(f.fileno())
+    except OSError as e:
+        raise RuntimeError(f"[checkpoint] preflight: writing {gigabytes} GB into {directory} failed ({e}); a checkpoint could not be saved here, so the job "
+                           f"is stopped before it trains. Free space or quota (a checkpoint set is several GB and a save needs the old and the new one) "
+                           f"and resubmit.") from e
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    print(f"[checkpoint] preflight: {gigabytes} GB written to and removed from {directory}: the weights folder can take a checkpoint")
+
+
+def _checkpoint_failed(err, where):
+    """Count one failed save; raises when the run of failures has reached IMG2T_CKPT_MAX_FAILS; otherwise returns the suffix of the log line."""
+    CKPT_STATE["consecutive"] += 1
+    CKPT_STATE["total"] += 1
+    if CKPT_MAX_FAILS and CKPT_STATE["consecutive"] >= CKPT_MAX_FAILS:
+        raise RuntimeError(f"[checkpoint] {CKPT_STATE['consecutive']} consecutive checkpoint saves failed (IMG2T_CKPT_MAX_FAILS={CKPT_MAX_FAILS}); the last "
+                           f"at {where}: {err}. A full disk or an exhausted quota is the usual cause. The files on disk are from the last successful "
+                           f"save; free the space and resubmit the same command to resume from them.") from err
+    return f" ({CKPT_STATE['consecutive']} in a row; the job stops at {CKPT_MAX_FAILS})" if CKPT_MAX_FAILS else ""
+
+
+def _checkpoint_ok():
+    CKPT_STATE["consecutive"] = 0
+
+
+def _require_last_checkpoint_saved():
+    """Called at the end of a stage, before the training state is stripped and the stage is reported complete."""
+    if CKPT_STATE["consecutive"] > 0:
+        raise RuntimeError(f"the last {CKPT_STATE['consecutive']} checkpoint save(s) of this stage failed ({CKPT_STATE['total']} in all): the weights on disk are "
+                           f"older than the end of training, so the stage is NOT marked complete. Free the space or quota and resubmit the same command.")
+
+
 def save_checkpoint(model, optimizer, epoch, batch, global_step, best_val_loss,
                     val_loss=None, epoch_complete=False):
     """Persist ``combine``/``router``/``expert_registry``/``text_output`` as
@@ -540,10 +714,13 @@ def save_checkpoint(model, optimizer, epoch, batch, global_step, best_val_loss,
             _prune_other_tagged_files("img2t_expert_registry", tag, ep)
             _prune_other_tagged_files("img2t_text_output", tag, tp)
     except (RuntimeError, OSError) as e:
+        suffix = _checkpoint_failed(e, f"epoch {epoch} batch {batch} step {global_step}")
         print(f"[checkpoint] save_checkpoint failed at epoch {epoch} batch {batch} "
               f"step {global_step} even after retries ({e}); skipping this "
               f"checkpoint and continuing training -- will try again at the "
-              f"next interval.")
+              f"next interval." + suffix)
+    else:
+        _checkpoint_ok()
 
 
 # --------------------------------------------------------------------------- #
@@ -608,14 +785,80 @@ def close_match(prediction, gold_answers, tol=0.05):
     return exact_match(prediction, gold_answers)
 
 
+def vqa_accuracy(prediction, answers):
+    """The VQA accuracy of one question, min(1, humans who gave the prediction / 3), over the answers with their repeats (the ten human answers of
+    VQAv2 / TextVQA, kept in `aux` with their repeats). Simplified: no leave-one-annotator-out average and no VQA answer normaliser beyond
+    normalize_answer. Logged only."""
+    pred = normalize_answer(prediction)
+    if not pred:
+        return 0.0
+    return min(1.0, sum(1 for a in answers if normalize_answer(a) == pred) / 3.0)
+
+
+# =========================================================================== #
+# The text layer (text_escape.py; the same as ocr_to_text.py's, CHANGELOG_ocr_to_text.md Round 4)
+# =========================================================================== #
+_LAYER = {}
+
+
+def own_weights_exist():
+    return bool(find_weights(f"{OWN_PREFIX}_expert_registry", "best") or find_weights(f"{OWN_PREFIX}_expert_registry", "latest"))
+
+
+def text_layer():
+    """None (the layer is off) or {'version': 'v1', 'digits': bool}: the character space this stage trains in. IMG2T_TEXT_ESCAPE unset follows the
+    weights the stage starts from: its own img2t_* when it has some (a resume), else IMG2T_INIT_PREFIX's marker (written by the stage that trained
+    them under the layer: text_to_text.py, then ocr_to_text.py), else off. An explicit value that contradicts those weights raises
+    (text_escape.resolve_layer)."""
+    if "layer" not in _LAYER:
+        if own_weights_exist():
+            start_prefix, label = OWN_PREFIX, f"this stage's own {OWN_PREFIX}_* weights"
+        else:
+            start_prefix, label = INIT_PREFIX, (f"{INIT_PREFIX}_* (IMG2T_INIT_PREFIX)" if INIT_PREFIX else "a fresh start")
+        _LAYER["layer"] = text_escape.resolve_layer("IMG2T_TEXT_ESCAPE", os.environ.get("IMG2T_TEXT_ESCAPE"), os.environ.get("IMG2T_TEXT_ESCAPE_DIGITS"),
+                                                    text_escape.read_marker(WEIGHTS_DIR, start_prefix), label)
+    return _LAYER["layer"]
+
+
+def reset_text_layer():
+    _LAYER.clear()
+
+
+def display_text(text):
+    """Text as a person should read it (the layer undone when it is on); only for logs."""
+    return text_escape.unescape(text) if (text and text_layer()) else text
+
+
+def rows_to_layer(rows):
+    """Rows are stored as they were compiled, in plain text (the compiled data on scratch is expensive and is kept as it is); with the layer on their
+    questions, answers and aliases are written in the layer's character space here, when they are loaded. Shallow copies: the images are shared, not
+    copied. Off: the rows are returned unchanged."""
+    layer = text_layer()
+    if not layer:
+        return rows
+    out = []
+    for r in rows:
+        r = dict(r)
+        r["input"] = text_escape.convert(r["input"], None, layer)
+        r["target"] = text_escape.convert(r["target"], None, layer)
+        r["aux"] = text_escape.convert_aliases(r.get("aux", ""), None, layer)
+        out.append(r)
+    return out
+
+
 def compute_reward_metric(source, pred_text, target_text, aux):
     """Task-specific reward/metric, dispatched off the 'source' column.
     Non-differentiable; used only for logging/validation, never for the
     training gradient (see module docstring)."""
+    if text_layer():          # judged on the plain text, as text_to_text.py does (the layer only changes how characters are written)
+        pred_text, target_text = text_escape.unescape(pred_text), text_escape.unescape(target_text)
+        aux = text_escape.unescape_aliases(aux or "")
     aliases = [a for a in (aux or "").split("|") if a]
     gold = aliases if aliases else [target_text]
     if source == "chartqa":
         return 1.0 if close_match(pred_text, gold) else 0.0
+    if source in img2t_data.VQA_SOURCES:        # vqav2, textvqa: the ten human answers are in aux, repeats kept
+        return vqa_accuracy(pred_text, gold)
     # geoqa, clevr: exact match on the answer string. ai2d, scienceqa: "MCQ
     # accuracy" collapses to the same exact_match check, since their
     # training target is already just the gold option's letter (see
@@ -700,7 +943,19 @@ def _load_image_tensor(img, size):
     from PIL import Image
     import numpy as np
 
-    img = img.convert("RGB").resize((size, size))
+    if isinstance(img, img2t_data.ImageRef):                 # the extended data path: a pointer into images.bin, decoded here
+        img = img.pil()
+    elif isinstance(img, dict) and img.get("bytes"):         # an arrow image column read with decode=False
+        import io
+        img = Image.open(io.BytesIO(img["bytes"]))
+    img = img.convert("RGB")
+    if FULL_RES:                                             # IMG2T_FULL_RES=1: the image's own size and aspect ratio (bounded above by FULL_RES_MAX_SIDE)
+        w, h = img.size
+        if max(w, h) > FULL_RES_MAX_SIDE:
+            scale = FULL_RES_MAX_SIDE / float(max(w, h))
+            img = img.resize((max(1, int(round(w * scale))), max(1, int(round(h * scale)))))
+    else:
+        img = img.resize((size, size))
     arr = torch.from_numpy(np.asarray(img, dtype="float32") / 255.0)
     return arr.permute(2, 0, 1).unsqueeze(0)
 
@@ -1071,13 +1326,50 @@ def split_dataset():
 
 
 def load_rows(path):
+    if EXT_MODE:
+        # the extended dataset (img2t_data.py): question rows whose `image` is an ImageRef into images.bin; `path` is TRAIN_DIR or VAL_DIR, which name the split
+        return rows_to_layer(img2t_data.load_rows(EXT_DIR, DATA_MODE, os.path.basename(path)))
     from datasets import load_from_disk
-    return list(load_from_disk(path))
+    return rows_to_layer(list(load_from_disk(path)))
+
+
+def make_data_context():
+    """What img2t_data's builders need from this script: the Hub cache, the CLEVR and Geometry3K downloads, the TextVQA files and the MCQ helpers."""
+    return img2t_data.Context(
+        DATA_MODE, EXT_DIR, max_words=HYPERPARAMS["global"]["max_input_len"],
+        fetch=img2t_data.make_hub_fetch(HF_CACHE), clevr_dir=_download_clevr, geometry_dir=_download_geometry3k,
+        textvqa=lambda: img2t_data.textvqa_files(os.path.join(DATA_DIR, "textvqa_raw")),
+        format_mcq=_format_mcq, mcq_letter=_mcq_answer_letter)
 
 
 def ensure_dataset_ready():
+    if EXT_MODE:
+        img2t_data.build_extended_dataset(make_data_context())
+        return
     compile_dataset()
     split_dataset()
+
+
+def check_data_mode(write=True):
+    """The progress file records the extended data options a run was tuned or trained with (only when IMG2T_SOURCES is set). A different mix, or a mix
+    against a run that already finished stages on the five-source dataset, stops the run: tuning and a half-trained model belong to one dataset."""
+    progress = load_progress()
+    recorded = progress.get("data_mode")
+    if DATA_MODE is None:
+        if recorded is not None:
+            raise RuntimeError(f"{PROGRESS_PATH} records stages run with the extended data options {recorded}, but IMG2T_SOURCES is not set now. Set the "
+                               f"same options again, or run with --reset_progress to start over.")
+        return
+    if recorded is None:
+        if progress.get("completed"):
+            raise RuntimeError(f"{PROGRESS_PATH} has stages {progress['completed']} finished on the five-source dataset, but the extended data options "
+                               f"{DATA_MODE} are set. Unset them, or run with --reset_progress to start over.")
+        if write:
+            progress["data_mode"] = DATA_MODE
+            save_progress(progress)
+    elif recorded != DATA_MODE:
+        raise RuntimeError(f"{PROGRESS_PATH} records the extended data options {recorded}, but {DATA_MODE} are set now. Set the recorded options, "
+                           f"or run with --reset_progress to start over.")
 
 
 # --------------------------------------------------------------------------- #
@@ -1175,8 +1467,9 @@ def build_model(device, d_model, half_precision):
     # build_model() itself doesn't need to know or care whether it's being
     # called for a fresh stage, a resume, or another script reusing these
     # weights entirely.
-    def _warm_start(module, component_name, label):
-        # Same corrupt-file tolerance as _load_weights_with_fallback (a
+    def _warm_start(module, component_name, label, init_component=None):
+        # With IMG2T_INIT_PREFIX set, a component with no img2t_* weights of its own starts from `<prefix>_<init_component>` (a missing file stops
+        # the run: a typo in the prefix must not turn into a random start). Same corrupt-file tolerance as _load_weights_with_fallback (a
         # truncated write from a flaky GPFS save shouldn't crash every
         # subsequent run that warm-starts from it) -- order is "best" then
         # "latest" here rather than _load_weights_with_fallback's
@@ -1197,11 +1490,18 @@ def build_model(device, d_model, half_precision):
                     os.remove(path)
                 except OSError:
                     pass
+        if INIT_PREFIX and init_component:
+            path = _find_best_or_latest(f"{INIT_PREFIX}_{init_component}")
+            if path is None:
+                raise RuntimeError(f"IMG2T_INIT_PREFIX={INIT_PREFIX!r}: no {INIT_PREFIX}_{init_component}_(best|latest)_epoch_*.pt in {WEIGHTS_DIR}")
+            _load_tolerant(module, path, device)
+            print(f"[img2t] {label} initialised from {os.path.basename(path)} (IMG2T_INIT_PREFIX={INIT_PREFIX})")
+            return
         print(f"[img2t] no {label} checkpoint found; using a fresh (randomly initialised) one")
 
-    _warm_start(model.combine, "img2t_combine", "combine")
-    _warm_start(model.router, "img2t_router", "router")
-    _warm_start(model.expert_registry, "img2t_expert_registry", "expert_registry")
+    _warm_start(model.combine, "img2t_combine", "combine", "combine")
+    _warm_start(model.router, "img2t_router", "router", "router")
+    _warm_start(model.expert_registry, "img2t_expert_registry", "expert_registry", "expert_registry")
 
     # Belt-and-suspenders: add_encoder() now matches the registered module's
     # own device (see EncRegistry.py), but re-syncing the whole model here
@@ -1372,7 +1672,7 @@ def evaluate_rewards(model, expert, val_rows, sample_size, seed, image_size, dev
         by_source.setdefault(r["source"], []).append(reward)
         if r["source"] not in logged_sources:
             logged_sources.add(r["source"])
-            print(f"  [reward-sample] {r['source']}: pred={pred!r} target={r['target']!r} reward={reward:.3f}")
+            print(f"  [reward-sample] {r['source']}: pred={display_text(pred)!r} target={display_text(r['target'])!r} reward={reward:.3f}")
     model.train()
     return {s: sum(v) / len(v) for s, v in by_source.items()}
 
@@ -1403,7 +1703,12 @@ def tune(device):
     print(f"[data] tuning on {len(tune_train)} train / {len(tune_val)} val rows")
 
     codec = SpmCodec(max_len=gcfg["max_target_len"])
-    space = HYPERPARAMS["search_space"]
+    space = dict(HYPERPARAMS["search_space"])
+    if INIT_PREFIX:
+        # Starting from trained weights, the default range (up to 1e-3) is made for a random start: a very high rate that learns the image answers
+        # fastest in a 250-step trial would be chosen while wrecking what the weights already know.
+        space["learning_rate"] = WARM_START_LR_RANGE
+        print(f"[tune] IMG2T_INIT_PREFIX is set: learning rate searched in {WARM_START_LR_RANGE} instead of {HYPERPARAMS['search_space']['learning_rate']}")
     budget = HYPERPARAMS["tune_budget_batches"]
     d_model = gcfg["d_model"]
     image_size = gcfg["image_size"]
@@ -1541,6 +1846,7 @@ def train(device, rank=0, world_size=1):
     main = is_main_process(rank)
     if main:
         print("\n===== TRAINING: image_to_text =====")
+        checkpoint_space_preflight(WEIGHTS_DIR, CKPT_PREFLIGHT_GB)
     rank0_first(rank, world_size, ensure_dataset_ready)
     train_rows = load_rows(TRAIN_DIR)
     val_rows = load_rows(VAL_DIR)
@@ -1552,6 +1858,12 @@ def train(device, rank=0, world_size=1):
     coefs = HYPERPARAMS["reward"]
     d_model = gcfg["d_model"]
     image_size = gcfg["image_size"]
+    if main:
+        layer = text_layer()
+        marker = text_escape.write_marker(WEIGHTS_DIR, OWN_PREFIX, layer)
+        print(f"[img2t] text layer: {layer or 'off'}" + (f" (marker {os.path.basename(marker)} written beside the weights)" if marker else ""))
+        print("[img2t] starting point: " + (f"IMG2T_INIT_PREFIX={INIT_PREFIX} (used for every component that has no img2t_* weights yet)" if INIT_PREFIX
+                                            else "this script's own weights, else fresh (no IMG2T_INIT_PREFIX)"))
 
     model = build_model(device, d_model, gcfg["half_precision_encoder"])
     expert = model.expert_registry.get_expert("text_output")
@@ -1623,8 +1935,15 @@ def train(device, rank=0, world_size=1):
         broadcast_parameters(model.parameters(), src=0)
     barrier(is_distributed)
 
-    ckpt_every = gcfg["checkpoint_every_batches"]
-    eval_every = gcfg["eval_every_batches"]
+    # IMG2T_CKPT_EVERY / IMG2T_EVAL_EVERY (optimizer steps; default: the values in HYPERPARAMS, one checkpoint per step and an evaluation every 300). A
+    # checkpoint is about 1.2 GB written by rank 0 while the other ranks wait, and a validation + reward evaluation is about 700 rows on rank 0 alone: at
+    # hundreds of thousands of rows per epoch both dominate the step time, so a longer interval is the first knob for speed (resume loses at most one interval).
+    ckpt_every = _parse_nonneg_number("IMG2T_CKPT_EVERY", os.environ.get("IMG2T_CKPT_EVERY"), integer=True) or gcfg["checkpoint_every_batches"]
+    eval_every = _parse_nonneg_number("IMG2T_EVAL_EVERY", os.environ.get("IMG2T_EVAL_EVERY"), integer=True) or gcfg["eval_every_batches"]
+    if main:
+        print(f"[img2t] image input: " + (f"full size (longest side at most {FULL_RES_MAX_SIDE} px, aspect ratio kept; IMG2T_FULL_RES=1)" if FULL_RES
+                                         else f"{image_size} x {image_size} squash")
+              + f" | checkpoint every {ckpt_every} step(s), evaluation every {eval_every} step(s)")
     self_correct_p = coefs["self_correct_prob"]
     val_sample = min(len(val_rows), 500)
 
@@ -1641,6 +1960,7 @@ def train(device, rank=0, world_size=1):
         skip_to = start_row if epoch == start_epoch else 0
         accum, batch_idx = 0, skip_to // batch_size
         optimizer.zero_grad()
+        epoch_started, epoch_start_rows = time.time(), skip_to
 
         for i in range(skip_to, len(order)):
             row = train_rows[order[i]]
@@ -1698,6 +2018,9 @@ def train(device, rank=0, world_size=1):
         start_row = 0
         if not main:
             continue
+        spent = max(1e-9, time.time() - epoch_started)
+        print(f"[epoch {epoch}] trained {len(order) - epoch_start_rows} rows per rank in {spent / 60:.1f} min ({(len(order) - epoch_start_rows) / spent:.1f} rows/s per rank, "
+              f"{world_size * (len(order) - epoch_start_rows) / spent:.1f} rows/s overall; includes the evaluations and checkpoints inside the epoch)")
         val = validate(model, expert, codec, device, val_rows, coefs, val_sample, image_size)
         best_val = min(best_val, val)
         rewards = evaluate_rewards(model, expert, val_rows, sample_size=300, seed=epoch,
@@ -1716,6 +2039,7 @@ def train(device, rank=0, world_size=1):
     # has genuinely finished, so it's stripped from img2t_expert_registry's
     # tagged files (keeping the weights themselves, unlike the old wrapper
     # file, which was dropped outright).
+    _require_last_checkpoint_saved()
     _strip_training_state("img2t_expert_registry")
     best_text_output = find_weights("img2t_text_output", "best")
     latest_text_output = find_weights("img2t_text_output", "latest")
@@ -1735,6 +2059,8 @@ def run_stages(args, device, rank=0, world_size=1):
 
     is_distributed = world_size > 1
     main = is_main_process(rank)
+    check_data_mode(write=main)
+    text_layer()          # a contradicting IMG2T_TEXT_ESCAPE stops the job now, not at its first validation
     progress = load_progress()
 
     if "tune" not in progress["completed"]:

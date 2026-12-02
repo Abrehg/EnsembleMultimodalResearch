@@ -1,4 +1,5 @@
 import os
+import random
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -90,8 +91,14 @@ class ReasoningVAE(nn.Module):
     the decoder with an image renderer (→ [B, C, H, W]) and route through the
     shared VisionEncoder for actual rendered chain-of-thought images.
     """
-    def __init__(self, d_model: int, vae_dim: int = 256):
+    def __init__(self, d_model: int, vae_dim: int = 256, guided: bool = False):
         super().__init__()
+        # guided=True (CHANGELOG_reasoning_to_text.md Round 10, the ReGuLaR-faithful variant): the PRIOR of step k is N(g(f_k), I), where f_k is a frozen text-encoder feature of the
+        # k-th segment of the worked solution and g a trainable adapter; the KL pulls the posterior toward it during training. At inference (no solution) the posterior alone is used,
+        # as in ReGuLaR (arXiv 2601.23184: the rendered chain guides training only). guided=False is the original N(0, I) VAE, unchanged.
+        self.guided = guided
+        if guided:
+            self.prior_adapter = nn.Sequential(nn.Linear(d_model, d_model // 2), nn.GELU(), nn.Linear(d_model // 2, vae_dim))
         self.encoder     = nn.Sequential(nn.Linear(d_model, d_model // 2), nn.GELU())
         self.mu_proj     = nn.Linear(d_model // 2, vae_dim)
         self.logvar_proj = nn.Linear(d_model // 2, vae_dim)
@@ -101,10 +108,12 @@ class ReasoningVAE(nn.Module):
             nn.Linear(d_model // 2, d_model),
         )
 
-    def forward(self, h: torch.Tensor):
+    def forward(self, h: torch.Tensor, prior_feat: Optional[torch.Tensor] = None, kl_mode: str = "std"):
         """
-        h       : [B, K, D]
-        Returns : feature [B, 1, D], kl scalar
+        h          : [B, K, D]
+        prior_feat : [B, D] frozen text-encoder feature of this step's solution segment (guided VAE only)
+        kl_mode    : "std" the KL to N(0, I) (the original); "guided" the KL to N(g(prior_feat), I); "none" no KL (a step without a segment)
+        Returns    : feature [B, 1, D], kl scalar
         """
         h_pool  = h.mean(dim=1)
         enc     = self.encoder(h_pool)
@@ -114,7 +123,13 @@ class ReasoningVAE(nn.Module):
         z = mu + torch.exp(0.5 * logvar) * torch.randn_like(mu) if self.training else mu
 
         feature = self.decoder(z).unsqueeze(1)                            # [B, 1, D]
-        kl      = -0.5 * (1 + logvar - mu.pow(2) - logvar.exp()).sum(dim=-1).mean()
+        if kl_mode == "guided" and self.guided and prior_feat is not None:
+            zhat = self.prior_adapter(prior_feat)
+            kl = 0.5 * (logvar.exp() + (mu - zhat).pow(2) - 1 - logvar).sum(dim=-1).mean()          # KL(N(mu, sigma^2) || N(zhat, I))
+        elif kl_mode == "none":
+            kl = mu.new_zeros(())
+        else:
+            kl = -0.5 * (1 + logvar - mu.pow(2) - logvar.exp()).sum(dim=-1).mean()
         return feature, kl
 
 
@@ -210,6 +225,7 @@ class ReasoningExpert(nn.Module):
 
         # None until set_vae() is called; registered as submodule on assignment
         self.vae: Optional[ReasoningVAE] = None
+        self._guide: Optional[torch.Tensor] = None      # [B, K_seg, D]: set by set_guide() for one call (training with a guided VAE), cleared after
 
         self.last_ponder_cost: Optional[torch.Tensor]          = None
         self.last_geometric_confidence: Optional[torch.Tensor] = None
@@ -226,6 +242,114 @@ class ReasoningExpert(nn.Module):
         self.last_ponder_cost_raw: Optional[torch.Tensor]      = None
         self.last_kl_loss_raw: Optional[torch.Tensor]          = None
 
+        # Fixed-depth recursion ("recursion v2", CHANGELOG_reasoning_to_text.md Round 12). "act" (the default) is the loop above, unchanged. configure_recursion() switches to a
+        # fixed number of recursive steps with no halting: sampled per call in training, a set depth in evaluation. The analysis of the first arm (RUNS_CATALOG.md section 48)
+        # found that ACT halted after the first step (mean 1.22 of 4 steps, weight 0.996 on step 1): the recursion was never exercised.
+        self.depth_mode: str = "act"
+        self.train_depth: Optional[tuple] = None
+        self.eval_depth: Optional[int] = None
+        self.keep_step_states: bool = False                  # a training loop with deep supervision sets this; the states are then kept in last_step_states
+        self.last_step_states: Optional[list] = None
+        self.last_depth: Optional[int] = None
+        self._act_max_steps: Optional[int] = None
+
+        # Context tokens (Round 15 of CHANGELOG_reasoning_to_text.md): extra tokens the block cross-attends to at every step, next to the pooled state: the question's token-level features
+        # for the text arms, the tokens of any other input (a page, an image, a problem statement, a plan so far) when the block is used elsewhere. Off by default; configure_context()
+        # registers its three small parameters, so a module without it has exactly the state dict it always had. Fixed-depth mode only.
+        self.context_enabled: bool = False
+        self.require_context: bool = False
+
+    def configure_recursion(self, train_depth, eval_depth):
+        """Fixed-depth recursion: every call runs `K` steps of the same block (TRM block, then external-memory look-back if any, then BAR), no halting, and returns the state after the
+        last step. K is drawn uniformly from the integers lo..hi (`train_depth` = (lo, hi)) on every call while the module is in training mode, and is `eval_depth` otherwise (it may
+        exceed hi: that is how a depth sweep goes beyond the trained depths). `max_steps` becomes hi (the normaliser of the ponder term, which has no gradient in this mode either)."""
+        lo, hi = int(train_depth[0]), int(train_depth[1])
+        if not (1 <= lo <= hi):
+            raise ValueError(f"train_depth {train_depth!r}: expected 1 <= lo <= hi")
+        if int(eval_depth) < 1:
+            raise ValueError(f"eval_depth {eval_depth!r}: expected at least 1")
+        if self._act_max_steps is None:
+            self._act_max_steps = self.max_steps
+        self.depth_mode, self.train_depth, self.eval_depth, self.max_steps = "fixed", (lo, hi), int(eval_depth), hi
+
+    def disable_recursion(self):
+        """Back to the original ACT loop (and its step budget)."""
+        if self._act_max_steps is not None:
+            self.max_steps = self._act_max_steps
+        self.depth_mode, self.train_depth, self.eval_depth = "act", None, None
+        self.keep_step_states, self.last_step_states, self.last_depth = False, None, None
+
+    def configure_context(self, require=False):
+        """Switch on the context input: LayerNorm and a linear map of the context tokens plus a learned type vector (so the block can tell them from the pooled state) are appended to the
+        cross-attention memory of every step. `require`: a call without context raises (a training run must never silently run without it); otherwise a call without context runs on the
+        state alone."""
+        d = self.d_model
+        if getattr(self, "ctx_proj", None) is None:
+            # created on the device and with the dtype of the block's own parameters: a block that has already been moved to a GPU (the pipeline calls this after `model.to(device)`) must not
+            # grow CPU parameters (job 4938228 died in broadcast_parameters with "Tensors must be CUDA and dense" on all six ranks, 2026-11-28; CPU tests cannot see this)
+            ref = next(self.parameters())
+            self.ctx_norm = nn.LayerNorm(d).to(device=ref.device, dtype=ref.dtype)
+            self.ctx_proj = nn.Linear(d, d).to(device=ref.device, dtype=ref.dtype)
+            self.ctx_type = nn.Parameter(torch.randn(1, 1, d, device=ref.device, dtype=ref.dtype) * 0.02)
+        self.context_enabled, self.require_context = True, bool(require)
+
+    def disable_context(self):
+        """Back to the block without a context path; its parameters are removed, so the state dict is the original one again."""
+        for name in ("ctx_norm", "ctx_proj", "ctx_type"):
+            if hasattr(self, name):
+                delattr(self, name)
+        self.context_enabled = self.require_context = False
+
+    def context_memory(self, state: torch.Tensor, context: Optional[torch.Tensor] = None):
+        """The context as cross-attention memory [B, M, D], or None when there is none. `context` (an argument of forward) wins over `state.context_tokens` (what a pipeline attaches to the
+        routed state); the tokens are [B, M, D] in any space (the block normalises and projects them)."""
+        if not self.context_enabled:
+            return None
+        ctx = context if context is not None else getattr(state, "context_tokens", None)
+        if ctx is None:
+            if self.require_context:
+                raise RuntimeError("this reasoning block was configured to require context tokens (configure_context(require=True)) and was called without them")
+            return None
+        return self.ctx_proj(self.ctx_norm(ctx)) + self.ctx_type
+
+    def _forward_fixed(self, state: torch.Tensor, memory_vectors: Optional[torch.Tensor] = None, context: Optional[torch.Tensor] = None):
+        """The fixed-depth loop: the same step as the ACT loop (TRM block over [initial state | buffer], look-back, BAR over the residuals so far, buffer entry = mean of the new
+        state), run K times; the output is the last state, there is no weighted average and no halting head in the path."""
+        if self.vae is not None:
+            raise NotImplementedError("fixed-depth recursion is the plain TRM block; the VAE variants keep the ACT loop")
+        B = state.size(0)
+        K = random.randint(*self.train_depth) if self.training else int(self.eval_depth)
+        ctx = self.context_memory(state, context)
+        h = state
+        buffer: list = []
+        residual_stack: list = []
+        steps: list = []
+        for _ in range(K):
+            h_prev = h
+            memory = torch.cat([state] + ([ctx] if ctx is not None else []) + ([torch.cat(buffer, dim=1)] if buffer else []), dim=1)
+            h = self.trm(h, memory)
+            if memory_vectors is not None:
+                h = self.memory_lookback(h, memory_vectors)
+            residual = h - h_prev
+            h = self.bar(h, residual_stack)
+            residual_stack.append(residual)
+            buffer.append(h.mean(dim=1, keepdim=True))
+            if self.keep_step_states:
+                steps.append(h)
+        cost = torch.full((B,), float(K), device=state.device)
+        self.last_depth = K
+        self.last_step_states = steps if self.keep_step_states else None
+        self.last_ponder_cost = cost
+        self.last_ponder_cost_raw = cost
+        self.last_geometric_confidence = (1.0 - F.cosine_similarity(state.detach().mean(dim=1), h.detach().mean(dim=1), dim=-1))
+        self.last_kl_loss = torch.zeros((), device=state.device)
+        self.last_kl_loss_raw = self.last_kl_loss
+        return None, h
+
+    def set_guide(self, feats: Optional[torch.Tensor]):
+        """Frozen text-encoder features of the segments of the worked solution for the NEXT forward call only ([B, K_seg, D]; None = no guide, which is also the inference case)."""
+        self._guide = feats
+
     def set_vae(self, vae: ReasoningVAE):
         """Attach the VAE reasoning block (post-training). Registered as a submodule."""
         self.vae = vae
@@ -234,6 +358,7 @@ class ReasoningExpert(nn.Module):
         self,
         state: torch.Tensor,
         memory_vectors: Optional[torch.Tensor] = None,
+        context: Optional[torch.Tensor] = None,
     ):
         """
         Args:
@@ -244,6 +369,11 @@ class ReasoningExpert(nn.Module):
             output : None      — no text artifact; reasoning is encoded in the state
             state  : [B, K, D] — updated latent state carrying the reasoning result
         """
+        if self.depth_mode == "fixed":
+            return self._forward_fixed(state, memory_vectors, context)
+        if self.context_enabled:
+            raise NotImplementedError("the context input is part of the fixed-depth recursion; configure_recursion() first")
+
         B = state.size(0)
         device = state.device
         state_init = state.detach().clone()
@@ -264,7 +394,14 @@ class ReasoningExpert(nn.Module):
 
             # Render current hidden state to a visual guide via VAE (if attached)
             if self.vae is not None:
-                v_feat, kl = self.vae(h)              # [B, 1, D], scalar
+                if getattr(self.vae, "guided", False) and self._guide is not None:
+                    # a step with a segment is pulled toward that segment's prior; a step beyond the last segment has no prior and no KL
+                    if step < self._guide.size(1):
+                        v_feat, kl = self.vae(h, prior_feat=self._guide[:, step], kl_mode="guided")
+                    else:
+                        v_feat, kl = self.vae(h, kl_mode="none")
+                else:
+                    v_feat, kl = self.vae(h)          # [B, 1, D], scalar
                 total_kl = total_kl + kl
             else:
                 v_feat = None

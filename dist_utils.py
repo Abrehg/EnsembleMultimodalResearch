@@ -171,3 +171,14 @@ def broadcast_parameters(parameters, src=0):
     it only keeps identically-initialised parameters in sync going forward."""
     for p in parameters:
         dist.broadcast(p.data, src=src)
+
+
+def broadcast_flag(value, is_distributed, device, src=0):
+    """Rank ``src``'s boolean, on every rank. Every rank must call it the same number of times; ranks other than ``src`` pass any value
+    (it is ignored) and get rank ``src``'s back. Used for decisions only one rank makes, such as text_to_text.py's early stop (rank 0
+    alone validates). Without a process group it just returns bool(value)."""
+    if not is_distributed:
+        return bool(value)
+    flag = torch.tensor([1 if value else 0], dtype=torch.int32, device=device)
+    dist.broadcast(flag, src=src)
+    return bool(flag.item())

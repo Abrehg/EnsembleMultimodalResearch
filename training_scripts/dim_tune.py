@@ -90,7 +90,7 @@ PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 MODELS_DIR = os.path.join(PROJECT_DIR, "models")
 
 # Everything data-related lives on scratch (not barn) this time.
-SCRATCH_DIR = "/gpfs/u/home/ENMM/ENMMsrtk/scratch/"
+SCRATCH_DIR = os.path.join(os.environ.get("CLUSTER_SCRATCH") or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scratch"), "")
 DATA_DIR = os.path.join(SCRATCH_DIR, "dim_tune")
 
 # The model package imports its submodules as top-level (e.g. `from Logic

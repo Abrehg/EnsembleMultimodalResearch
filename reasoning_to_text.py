@@ -134,23 +134,91 @@ over-constraining supervised signal nor an abruptly-introduced RL signal
 (gradient collapse) wins by default. reasoning_rl (stage 5) is deliberately
 left untouched by this and stays pure REINFORCE.
 
+Phased curriculum (CHANGELOG_reasoning_to_text.md, Round 1)
+------------------------------------------------------------
+The five stages above no longer run once over one mixed dataset. The reasoning expert is trained in four PHASES, chosen per
+run with the environment variable R2T_PHASE, each continuing from the previous phase's finished weights:
+
+    trm_text    TRM only (no VAE), text rows        stages: traj_gen, tune, train
+    trm_ocr     TRM only, OCR page + text rows      stages: traj_gen, train           (needs the frozen OCR encoder)
+    vae_text    VAE attached (the added module),    stages: train                     (base TRM near-frozen, VAE at full lr)
+                text rows
+    vae_image   VAE attached, image + text rows     stages: traj_gen, train           (needs the frozen vision encoder)
+    rl          the small REINFORCE-only stage      stages: train
+
+Each phase has its own data folder, progress file (reasoning_to_text_progress_<phase>.json) and weight prefix
+(reasoning_<phase>_*). Resubmitting the launcher with the same R2T_PHASE runs that phase's next unfinished stage, exactly as
+before. A phase refuses to start unless its predecessor finished (R2T_COLD_START=1 overrides); the first phase starts from
+R2T_INIT_PREFIX (for example t2t_stage2_long_l1: its text_output, combine and router) or, without it, from scratch.
+R2T_REPLAY (default 0.25) mixes rows of the earlier phases into a later phase so what was learned is not forgotten.
+R2T_SELECTOR=fixed sends every row through the reasoning expert and switches the selection loss off (the educational agent's
+fixed selector: Logic.FixedSequenceRouter swapped into the same MultimodalModel, CHANGELOG_Logic.md Round 2).
+
 Checkpoint naming, resumability, distributed training, the Optuna
 target-total/OOM-soft-fail machinery, and _prune_other_tagged_files' resume-
 miss safety check are all identical in spirit and code to the other three
 *_to_text.py scripts (duplicated, not imported -- established project
 convention).
+
+Round 5 additions (CHANGELOG_reasoning_to_text.md; all opt-in, none changes a command that worked before)
+-----------------------------------------------------------------------------------------------------
+The phases above write one- to ten-token answers, while the decoder they train was made fluent on worked solutions of up to 512 tokens by
+text_to_text.py. In the fit mock the decoder's cross-entropy on real long text rose from 11 to 27 nats across the phases (Logs/RUNS_CATALOG.md
+section 27a). These options keep that ability and let the reasoning module use it:
+
+    R2T_TEXT_REPLAY=0.25   every epoch also trains on 0.25 x (the phase's own rows) text rows from a text_to_text dataset, a new window of them each
+                           epoch, and validation gets the same share of rows whose question was not trained on. R2T_TEXT_REPLAY_TAG=wide-full picks the
+                           dataset (default long), R2T_TEXT_REPLAY_SOURCES the sources (notation of t2t_replay.parse_sources: names, `old`, `wide`; default
+                           `old` plus `wide` when the dataset has license-clean wide sources; a source that needed a license switch is replayed only when
+                           named), R2T_TEXT_REPLAY_POOL=20000 the rows kept per source, R2T_T2T_DATA_DIR where the data is. Replayed rows are named t2t_<source>,
+                           keep their own target caps (up to 512 tokens), are converted to this phase's character space, go through the text decoder
+                           without the reasoning expert (unless R2T_SELECTOR=fixed), are weighted 1 whatever the supervised schedule says, and skip the
+                           self-correction and sampled-generation (RL) terms, whose 32-token generations are meaningless for a long target. The rl
+                           phase does not replay text.
+    R2T_OVERRIDES='{"reward.trajectory_decoder_coef": 0.5}'
+                           the decoder also writes the worked solution (the dataset's own for NuminaMath and GSM8K, Qwen's elsewhere, only when it passes the
+                           same ROUGE gate as the imitation term) from the reasoning-refined state: teacher-forced cross-entropy on the whole trajectory,
+                           skipped for a trajectory longer than global.max_trajectory_target_len (384 tokens; never cut, a cut target teaches a false
+                           early stop), on a share reward.trajectory_decoder_prob (1.0) of the eligible rows, outside the supervised/RL schedule.
+    R2T_OVERRIDES='{"decoder_lr_scale": 0.1}'
+                           the text_output decoder trains at 0.1 x the learning rate of the rest (text_to_text.py trained it at 0.3 x through the stage-0
+                           winner's T2T_DECODER_LR_SCALE, which this script did not apply). Default 1.0 = one parameter group, as before. Do not change it
+                           between a run and its resume: the optimizer state would not match (the resume stops with an error).
+    The text layer. Unset, R2T_TEXT_ESCAPE follows the weights the phase starts from (its own, else its predecessor phase's, else R2T_INIT_PREFIX's):
+    the marker file `<prefix>_text_escape.json` that text_to_text.py and ocr_to_text.py write beside weights trained under the layer (text_escape.py).
+    Inputs, targets, aliases and trajectories are then written in that character space and the reward is judged on the plain text; the phase writes
+    its own marker so the next phase follows. R2T_TEXT_ESCAPE=0 or 1 states it explicitly; a value that contradicts the starting weights stops the run.
+
+Round 7 additions (CHANGELOG_reasoning_to_text.md, CHANGELOG_r2t_data.md; all opt-in: with none of them set nothing above changes)
+-----------------------------------------------------------------------------------------------------------------------------------
+
+    R2T_MIX=v2             the user's mixes of 2026-11-10 (r2t_data.py): the same five phases, names, order and weight prefixes, other sources, other data folders and progress
+                           files (`reasoning_to_text_progress_<phase>_v2.json`). One dataset per modality, rows tagged base / extra: trm_text trains on the base text rows (NuminaMath,
+                           GSM8K, CommonsenseQA, LogiGlue, TruthfulQA, MetaMathQA, OpenMathInstruct-2, RuleTaker, StrategyQA, DROP, QASC, FinQA), vae_text on base + extra (+ a new
+                           NuminaMath slice, AQuA-RAT, MathInstruct, hendrycks_math, HotpotQA, TAT-QA); trm_ocr on DocVQA (all of it, from the OCR stage's extended folder,
+                           R2T_DOCVQA_DIR), rendered logic / math / DROP / FinQA / TAT-QA pages, TAT-DQA (pages rendered by render_tatdqa_pages.py, R2T_TATDQA_PAGES) and step
+                           checking on a rendered solution; vae_image on the image stage's dataset (the same IMG2T_* variables, base + the IMG2T_EXTRA slice); rl on a sample of those
+                           image rows plus DeepScaleR, OpenR1-Math, Eurus-2-RL-Data and Big-Math-RL-Verified. A problem is validation by a hash of its text in every phase. No Qwen
+                           trajectories: the worked solutions are the datasets' own (traj_gen is skipped; a phase has fewer stages). Caps: R2T_OVERRIDES data.<source>_cap.
+    R2T_FULL_RES=1         image rows go to the vision encoder at their own size and aspect ratio (longest side at most R2T_FULL_RES_MAX_SIDE, default 1024) instead of the 224 squash.
+    R2T_CKPT_EVERY / R2T_EVAL_EVERY   optimizer steps between checkpoints (default 1) and between evaluations (default 300): at these data sizes both dominate the step time.
+    Each epoch also logs `[epoch N] trained R rows per rank in M min (x rows/s per rank, y rows/s overall ...)`.
 """
 
 import argparse
 import glob
+import hashlib
+import io
 import json
 import math
 import os
+import pickle
 import random
 import re
 import string
 import sys
 import time
+import zipfile
 
 import torch
 import torch.nn as nn
@@ -163,26 +231,31 @@ PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 MODELS_DIR = os.path.join(PROJECT_DIR, "models")
 if MODELS_DIR not in sys.path:
     sys.path.insert(0, MODELS_DIR)
+if PROJECT_DIR not in sys.path:
+    sys.path.insert(0, PROJECT_DIR)
+import t2t_replay          # text rows of a text_to_text dataset for the replay (CHANGELOG_t2t_replay.md); stdlib only
+import stage_gates         # recorded acceptance tests the next stage requires (CHANGELOG_stage_gates.md)
+import text_escape        # the reversible unknown-token layer (CHANGELOG_text_escape.md); stdlib only
+import img2t_data         # the image stage's one-copy-per-image store and its downloader (CHANGELOG_img2t_data.md); stdlib at import
+import r2t_data           # the v2 mixes, R2T_MIX=v2 (CHANGELOG_r2t_data.md); stdlib at import
 
-SCRATCH_DIR = "/gpfs/u/home/ENMM/ENMMsrtk/scratch/"
+# R2T_SCRATCH_DIR / R2T_STATE_DIR / R2T_WEIGHTS_DIR move the data, the progress files and the weights (tests use temporary
+# directories; the defaults are the cluster paths and are unchanged).
+SCRATCH_DIR = os.environ.get("R2T_SCRATCH_DIR") or os.path.join(os.environ.get("CLUSTER_SCRATCH") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "scratch"), "")
 DATA_DIR = os.path.join(SCRATCH_DIR, "reasoning_to_text_data")
-STUDY_DIR = os.path.join(PROJECT_DIR, "studies", "reasoning_to_text")
+STATE_DIR = os.environ.get("R2T_STATE_DIR", PROJECT_DIR)
+STUDY_DIR = os.path.join(STATE_DIR, "studies", "reasoning_to_text")
 # All weight files -- including the resumable "_wrapper" checkpoints --
 # live here on barn, never on scratch. scratch is reserved strictly for
 # datasets/HF cache. Shared with every other *_to_text.py / enc_pre.py.
-WEIGHTS_DIR = os.path.join(PROJECT_DIR, "weights")
+WEIGHTS_DIR = os.environ.get("R2T_WEIGHTS_DIR", os.path.join(PROJECT_DIR, "weights"))
 HF_CACHE = os.path.join(DATA_DIR, "hf_cache")
-PROGRESS_PATH = os.path.join(PROJECT_DIR, "reasoning_to_text_progress.json")
-
-COMPILED_DIR = os.path.join(DATA_DIR, "compiled")
-TRAIN_DIR = os.path.join(DATA_DIR, "train")
-VAL_DIR = os.path.join(DATA_DIR, "val")
+# PROGRESS_PATH, COMPILED_DIR, TRAIN_DIR, VAL_DIR and TRAJECTORY_JSONL depend on the phase: see "Phases" below.
 # Resumable JSONL sidecar for Qwen-generated trajectories, keyed by row_id
 # (assigned once at compile time -- see compile_dataset). Not an arrow
 # dataset: arrow datasets aren't efficiently appendable/updatable in place,
 # and this needs to survive a killed/resubmitted job mid-generation the same
 # way every other long-running stage in this project does.
-TRAJECTORY_JSONL = os.path.join(DATA_DIR, "trajectories.jsonl")
 
 TOKENIZER_PATH = os.path.join(MODELS_DIR, "Encoders", "multimodal_bpe.model")
 PAD_ID, UNK_ID, BOS_ID, EOS_ID = 0, 1, 2, 3
@@ -206,12 +279,183 @@ GEOMETRY3K_GDRIVE_FOLDER_ID = "1d05WYXtlgKIoaPpK1v94LYph_heiXM7Z"
 TRUTHFULQA_HF = "truthfulqa/truthful_qa"
 TRUTHFULQA_CONFIG = "generation"
 COMMONSENSEQA_HF = "tau/commonsense_qa"
+GSM8K_HF = "openai/gsm8k"
+DOCVQA_HF = "lmms-lab/DocVQA"
+DOCVQA_CONFIG = "DocVQA"
+CHARTQA_HF = "HuggingFaceM4/ChartQA"
+AI2D_HF = "lmms-lab/ai2d"
+SCIENCEQA_HF = "derek-thomas/ScienceQA"
 
 # Which sources route through the reasoning expert -- also doubles as the
 # ground-truth "correct expert" label for the selection loss (see module
 # docstring).
-REASONING_SOURCES = {"logi_glue", "numinamath", "geoqa"}
-NO_REASONING_SOURCES = {"truthfulqa", "commonsenseqa"}
+REASONING_SOURCES = {"logi_glue", "numinamath", "gsm8k", "docvqa", "rendered_logic", "rendered_math", "geoqa", "chartqa"}
+NO_REASONING_SOURCES = {"truthfulqa", "commonsenseqa", "ai2d", "scienceqa"}
+
+# --------------------------------------------------------------------------- #
+# Phases (see the module docstring)
+# --------------------------------------------------------------------------- #
+TEXT_SOURCES = ["logi_glue", "numinamath", "gsm8k", "truthfulqa", "commonsenseqa"]
+OCR_SOURCES = ["docvqa", "rendered_logic", "rendered_math"]
+IMAGE_SOURCES = ["geoqa", "ai2d", "scienceqa", "chartqa"]
+# Which encoder a source's image goes through (sources not listed here have no image).
+OCR_IMAGE_SOURCES = set(OCR_SOURCES)
+
+PHASES = {
+    "trm_text": {"sources": TEXT_SOURCES, "data_phase": "trm_text", "vae": False, "predecessor": None,
+                 "stages": ("traj_gen", "tune", "train"), "replay": ()},
+    "trm_ocr": {"sources": OCR_SOURCES, "data_phase": "trm_ocr", "vae": False, "predecessor": "trm_text",
+                "stages": ("traj_gen", "train"), "replay": ("trm_text",)},
+    # vae_text trains on the same rows as trm_text (same data folder), with a replay of OCR rows.
+    "vae_text": {"sources": TEXT_SOURCES, "data_phase": "trm_text", "vae": True, "predecessor": "trm_ocr",
+                 "stages": ("train",), "replay": ("trm_ocr",)},
+    "vae_image": {"sources": IMAGE_SOURCES, "data_phase": "vae_image", "vae": True, "predecessor": "vae_text",
+                  "stages": ("traj_gen", "train"), "replay": ("trm_text", "trm_ocr")},
+    # The small RL stage reuses the image phase's data (and replay).
+    "rl": {"sources": IMAGE_SOURCES, "data_phase": "vae_image", "vae": True, "predecessor": "vae_image",
+           "stages": ("train",), "replay": ("trm_text", "trm_ocr")},
+}
+
+
+def parse_phase(raw):
+    phase = (raw or "trm_text").strip()
+    if phase not in PHASES:
+        raise ValueError(f"R2T_PHASE={raw!r}: expected one of {list(PHASES)}")
+    return phase
+
+
+def parse_selector(raw):
+    sel = (raw or "learned").strip().lower()
+    if sel not in ("learned", "fixed"):
+        raise ValueError(f"R2T_SELECTOR={raw!r}: expected 'learned' or 'fixed'")
+    return sel
+
+
+# R2T_MIX=v2 (CHANGELOG_reasoning_to_text.md Round 7; unset = the original mixes above, unchanged): the user's mixes of 2026-11-10. The phases keep their names, order and
+# weight prefixes; their sources, data folders (r2t_data.py: one dataset per modality, tiers base / extra) and progress files (`..._<phase>_v2.json`) change.
+MIX = r2t_data.parse_mix(os.environ.get("R2T_MIX"))
+# R2T_MIX=v3 (CHANGELOG_reasoning_to_text.md Round 10): the v2 data layer with the phases trm_text, trmvae_text (the two matched text arms), ocr_reason, rl_text, image_reason, rl_image.
+# R2T_ARCH=trm|trmvae names the architecture the phases after the arms continue from (the user's pick after comparing the arms).
+ARCH = r2t_data.parse_arch(os.environ.get("R2T_ARCH"))
+MIX_TAG = r2t_data.data_layer(MIX) if MIX else None        # the name data folders, markers and progress files carry (v3 shares v2's)
+RL_TEXT_FROM = r2t_data.parse_rl_text_from(os.environ.get("R2T_RL_TEXT_FROM"))        # Round 17: "arm" = the text-only RL phase continues from the text arm and needs no OCR
+if MIX:
+    PHASES = r2t_data.reasoning_phases(MIX, ARCH, RL_TEXT_FROM if RL_TEXT_FROM == "arm" else None)
+# the sources of the v2 mixes are classified here too (a source in neither set raises at compile time in the original path; the v2 path classifies by these sets)
+REASONING_SOURCES |= r2t_data.REASONING_V2
+NO_REASONING_SOURCES |= r2t_data.NO_REASONING_V2
+OCR_IMAGE_SOURCES |= r2t_data.OCR_IMAGE_SOURCES_V2
+IMAGE_SOURCE_NAMES = set(IMAGE_SOURCES) | set(r2t_data.IMAGE_SOURCES_V2)
+
+PHASE = parse_phase(os.environ.get("R2T_PHASE"))
+PHASE_CFG = PHASES[PHASE]
+SELECTOR = parse_selector(os.environ.get("R2T_SELECTOR"))
+REPLAY_FRACTION = float(os.environ.get("R2T_REPLAY", "0.25"))
+INIT_PREFIX = os.environ.get("R2T_INIT_PREFIX") or None
+COLD_START = os.environ.get("R2T_COLD_START", "0") == "1"
+
+
+# Recursion v2 (CHANGELOG_reasoning_to_text.md Round 12). The settings of the phase trm2_text, parsed whatever the phase is so that eval_reasoning_text.py and analyze_reasoning_module.py
+# can switch a model to them: R2T_TRM_DEPTH = the depths one training call draws from, "lo-hi" (default 2-6); R2T_TRM_EVAL_DEPTH = the depth of validation and evaluation (default 4, the
+# step budget of the first arm); R2T_TRM_DEEP_SUP = the weight of the deep-supervision term (default 0.5; 0 turns it off). Nothing changes for any other phase.
+def _parse_depth_range(raw):
+    text = (raw or "2-6").strip()
+    try:
+        lo, hi = (int(x) for x in (text.split("-") if "-" in text else (text, text)))
+    except ValueError:
+        raise ValueError(f"R2T_TRM_DEPTH={raw!r}: expected 'lo-hi' or a single integer, e.g. 2-6")
+    if not 1 <= lo <= hi:
+        raise ValueError(f"R2T_TRM_DEPTH={raw!r}: expected 1 <= lo <= hi")
+    return lo, hi
+
+
+TRM_DEPTH = _parse_depth_range(os.environ.get("R2T_TRM_DEPTH"))
+TRM_EVAL_DEPTH = int(os.environ.get("R2T_TRM_EVAL_DEPTH") or 4)
+if TRM_EVAL_DEPTH < 1:
+    raise ValueError(f"R2T_TRM_EVAL_DEPTH={TRM_EVAL_DEPTH}: expected at least 1")
+DEEP_SUP_COEF = float(os.environ.get("R2T_TRM_DEEP_SUP") or 0.5)
+if DEEP_SUP_COEF < 0:
+    raise ValueError(f"R2T_TRM_DEEP_SUP={DEEP_SUP_COEF}: expected 0 or more")
+
+
+# The depth-trained arms by the name the evaluation scripts use (Round 15): trm2 = fixed-depth recursion; trm3 = the same plus the question's tokens as context for the block; trm3p = that
+# with one step only (the ablation: the tokens without recursion). `depth`: None = the variables above, else (train range, evaluation depth).
+ARM_SETTINGS = {"trm2": {"context": False, "depth": None}, "trm3": {"context": True, "depth": None}, "trm3p": {"context": True, "depth": ((1, 1), 1)}}
+
+
+def apply_recursion(reasoning_expert, on, context=False, depth=None):
+    """on=True: the fixed-depth recursion of the trm2/trm3 arms (depths and evaluation depth from the variables above, or `depth` = (train range, evaluation depth)); on=False: the original ACT
+    loop. `context`: the block also reads the question's token-level features (the routed state carries them as `context_tokens`, see encode_to_state). A model holds one arm's weights at
+    a time, so the evaluation scripts call this with every arm they load."""
+    if on:
+        reasoning_expert.configure_recursion(*(depth if depth else (TRM_DEPTH, TRM_EVAL_DEPTH)))
+    else:
+        reasoning_expert.disable_recursion()
+    if on and context:
+        reasoning_expert.configure_context(require=True)
+    else:
+        reasoning_expert.disable_context()
+
+
+def apply_arm(reasoning_expert, arm):
+    """The settings of an evaluation arm by name (cb, dec, trm and trmvae keep the original ACT loop and no context)."""
+    cfg = ARM_SETTINGS.get(arm)
+    apply_recursion(reasoning_expert, cfg is not None, bool(cfg and cfg["context"]), cfg["depth"] if cfg else None)
+
+
+def phase_prefix(phase):
+    """Weight-file prefix of a phase: reasoning_trm_text, reasoning_trm_ocr, reasoning_vae_text, reasoning_vae_image, reasoning_rl."""
+    return "reasoning_rl" if phase == "rl" else f"reasoning_{phase}"       # v3: reasoning_rl_text and reasoning_rl_image (two RL runs must not share files)
+
+
+def phase_data_dir(phase):
+    return os.path.join(DATA_DIR, PHASES[phase]["data_phase"])
+
+
+def phase_progress_path(phase):
+    return os.path.join(STATE_DIR, f"reasoning_to_text_progress_{phase}{'_' + MIX_TAG if MIX else ''}.json")
+
+
+STAGE_PREFIX = phase_prefix(PHASE)
+OCR_ENCODER_COMPONENT = os.environ.get("R2T_OCR_ENCODER_COMPONENT") or "ocr_read_encoder"     # the repaired encoder (CHANGELOG_ocr_to_text.md Round 11); `ocr_encoder` = the first one
+ALIGNED_PREFIX = os.environ.get("R2T_ALIGNED_PREFIX") or None       # the OCR stage's weights (OCR2T_STAGE_PREFIX) that ocr_reason combines with the reasoning expert of its predecessor
+GUIDED_VAE_IMPLEMENTED = True                  # the guided prior of arm B (CHANGELOG_reasoning_to_text.md Round 10)
+RL_PHASES = ("rl", "rl_text", "rl_image")
+IS_RL = PHASE in RL_PHASES
+PROGRESS_PATH = phase_progress_path(PHASE)
+COMPILED_DIR = os.path.join(phase_data_dir(PHASE), "compiled")
+TRAIN_DIR = os.path.join(phase_data_dir(PHASE), "train")
+VAL_DIR = os.path.join(phase_data_dir(PHASE), "val")
+if MIX:                                    # not folders: load_rows reads "v2:<phase>:<split>" and asks r2t_data for that phase's rows
+    TRAIN_DIR, VAL_DIR = f"v2:{PHASE}:train", f"v2:{PHASE}:val"
+# Resumable JSONL sidecar for Qwen-generated trajectories, keyed by row_id (per data folder, so vae_text shares trm_text's).
+TRAJECTORY_JSONL = os.path.join(phase_data_dir(PHASE), "trajectories.jsonl")
+
+
+def phase_modalities(phase):
+    """The encoders a phase needs: 'text' always, 'ocr' when it has OCR rows or replays them, 'vision' for image rows."""
+    cfg = PHASES[phase]
+    sources = set(cfg["sources"])
+    for r in cfg["replay"]:
+        sources |= set(PHASES[r]["sources"])
+    mods = {"text"}
+    if sources & OCR_IMAGE_SOURCES:
+        mods.add("ocr")
+    if sources & IMAGE_SOURCE_NAMES:
+        mods.add("vision")
+    return mods
+
+
+def is_control():
+    """True in the decoder-only control phase (dec_text): the same training as the arms, with the reasoning expert never called."""
+    return PHASE_CFG.get("reasoning") is False
+
+
+def row_needs_reasoning(row):
+    """Whether a row goes through the reasoning expert. The fixed selector (educational agent) sends every row through it; the control phase sends none."""
+    if is_control():
+        return False
+    return True if SELECTOR == "fixed" else row["source"] in REASONING_SOURCES
 
 
 # =========================================================================== #
@@ -222,12 +466,18 @@ HYPERPARAMS = {
         "d_model": 1024,
         "seed": 42,
         "max_input_len": 96,
+        # Word caps per source that replace max_input_len (96 cut the statement, question and options off long logic prompts, see
+        # CHANGELOG_text_to_text.md Round 22). Rendered pages carry their long text in the image, so their question stays short.
+        "max_input_len_overrides": {"logi_glue": 384, "numinamath": 256, "gsm8k": 192, "rendered_logic": 96, "rendered_math": 96},
+        "doc_image_size": 896,       # OCR page size (enc_pre.py's OCR pretraining size, as in ocr_to_text.py)
         "max_target_len": 32,
         # Token cap when encoding a Qwen-generated reasoning-chain string
         # through the frozen text encoder for the SRL imitation loss --
         # separate from max_target_len since chains are much longer than a
         # final answer.
         "max_trajectory_len": 256,
+        # Token cap of a worked solution used as a DECODER target (reward.trajectory_decoder_coef > 0; Round 5). A longer solution is skipped, never cut.
+        "max_trajectory_target_len": 384,
         "image_size": 224,           # for geoqa (see image_to_text.py's identical reasoning)
         "val_fraction": 0.05,
         "tune_train_subset": 2000,
@@ -321,6 +571,13 @@ HYPERPARAMS = {
         # (EncCombine.py's EncodingCombination + Logic.py's RoutingLogic) is
         # shared by every *_to_text.py script, so the same risk applies here.
         "koleo_coef": 1.0,
+
+        # Round 5 (0 = off, the old behaviour): the text decoder also writes the worked solution of a row from its reasoning-refined state
+        # (teacher-forced cross-entropy over the whole trajectory), so that the decoder keeps the long-form writing it learned in text_to_text.py
+        # and the reasoning module can have it transcribe a train of thought. Added outside the supervised/RL schedule. _prob is the share of the
+        # eligible rows that get the term at a step (cost control: a trajectory is up to 384 tokens, an answer about 8).
+        "trajectory_decoder_coef": 0.0,
+        "trajectory_decoder_prob": 1.0,
     },
 
     # Bumped from 3: each training row now does an extra sampled-generation
@@ -339,6 +596,9 @@ HYPERPARAMS = {
     # at the full tuned learning_rate) -- see reasoning_train's optimizer
     # param groups.
     "vae_lr_scale": 0.01,
+    # Round 5: learning-rate scale of the text_output decoder alone (all phases but rl). 1.0 = one parameter group, exactly as before. text_to_text.py
+    # trained the decoder at 0.3 x through T2T_DECODER_LR_SCALE of the stage-0 winner; this script applied no such scale.
+    "decoder_lr_scale": 1.0,
 
     "rl": {
         # "A small stage of RL" per the task spec -- a lightweight, standard
@@ -373,11 +633,18 @@ HYPERPARAMS = {
     },
 
     "data": {
-        # None = use the entire available split for every source, per the
-        # task spec (entire datasets, interleaved).
+        # None = use the entire available split for every source, per the task spec (entire datasets, interleaved) -- except
+        # NuminaMath-CoT, which is about 860k rows (98% of the old mix): a seeded reservoir sample of this many rows with a
+        # \\boxed{} answer is used instead (None = all of them).
         "logi_glue_cap": None,
-        "numinamath_cap": None,
+        "numinamath_cap": 100000,
+        "gsm8k_cap": None,
+        "docvqa_cap": 5000,           # trajectories for document pages are expensive; DocVQA is the extractive baseline
+        "rendered_cap": 5000,         # per rendered source (rendered_logic, rendered_math)
         "geoqa_cap": None,
+        "ai2d_cap": None,
+        "scienceqa_cap": None,
+        "chartqa_cap": None,
         "truthfulqa_cap": None,
         "commonsenseqa_cap": None,
     },
@@ -385,10 +652,177 @@ HYPERPARAMS = {
     "trajectory": {
         "qwen_model_id": "Qwen/Qwen2.5-VL-7B-Instruct",
         "max_new_tokens": 512,
+        # At most this many trajectories are generated per traj_gen run (the stage is resumable, so rerun to continue); rows
+        # that already carry a trajectory (NuminaMath, GSM8K: the dataset's own solution) are never sent to Qwen.
+        "max_rows": 20000,
     },
 }
 
-STAGES = ["traj_gen", "tune", "reasoning_train_trm", "reasoning_train_vae", "reasoning_rl"]
+STAGES = list(PHASE_CFG["stages"])      # of the selected phase (R2T_PHASE)
+# caps of the v2 sources (data.<name>_cap through R2T_OVERRIDES, like the original ones); the keys exist in every mix so an override never fails on the name
+for _k, _v in r2t_data.DEFAULT_CAPS.items():
+    HYPERPARAMS["data"].setdefault(_k, _v)
+
+
+# --------------------------------------------------------------------------- #
+# R2T_OVERRIDES: a JSON dict of dotted keys replacing hyperparameters without editing this file (same idea as text_to_text.py's
+# T2T_OVERRIDES). 'data.numinamath_cap', 'epochs', 'reward.brier_coef', 'global.eval_every_batches', 'rl.iters', 'trajectory.max_rows',
+# 'tune_trials', ... walk HYPERPARAMS and replace the value (cast to its type); 'hp.batch_size', 'hp.learning_rate', ... set the training
+# hyperparameters that otherwise come from the tuned file or the defaults. An unknown key raises, so a typo cannot silently do nothing.
+# --------------------------------------------------------------------------- #
+_HP_OVERRIDES = {}
+
+
+def _coerce_like(existing, value, key):
+    if isinstance(existing, dict):
+        raise ValueError(f"R2T_OVERRIDES[{key!r}] names a whole section; override its values with dotted keys such as '{key}.<name>'")
+    if existing is None:
+        return value
+    if isinstance(existing, bool):
+        if not isinstance(value, bool):
+            raise ValueError(f"R2T_OVERRIDES[{key!r}]: expected a bool, got {value!r}")
+        return value
+    if isinstance(existing, int):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or int(value) != value:
+            raise ValueError(f"R2T_OVERRIDES[{key!r}]: expected an integer, got {value!r}")
+        return int(value)
+    if isinstance(existing, float):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"R2T_OVERRIDES[{key!r}]: expected a number, got {value!r}")
+        return float(value)
+    if isinstance(existing, tuple):
+        return tuple(value)
+    return value
+
+
+def apply_overrides(raw, target=None):
+    """Apply a JSON dict of dotted-key overrides to HYPERPARAMS (or `target`); 'hp.*' keys are returned for load_best_hparams."""
+    target = HYPERPARAMS if target is None else target
+    hp_overrides = {}
+    if not raw:
+        return hp_overrides
+    spec = json.loads(raw) if isinstance(raw, str) else dict(raw)
+    for key, value in spec.items():
+        parts = key.split(".")
+        if parts[0] == "hp":
+            if len(parts) != 2 or parts[1] not in target["defaults"]:
+                raise KeyError(f"R2T_OVERRIDES: unknown training hyperparameter {key!r}; known: {sorted('hp.' + k for k in target['defaults'])}")
+            hp_overrides[parts[1]] = _coerce_like(target["defaults"][parts[1]], value, key)
+            continue
+        node = target
+        for part in parts[:-1]:
+            if not isinstance(node, dict) or part not in node:
+                raise KeyError(f"R2T_OVERRIDES: unknown key {key!r} (no {part!r}); top-level keys: {sorted(target)}")
+            node = node[part]
+        if not isinstance(node, dict) or parts[-1] not in node:
+            raise KeyError(f"R2T_OVERRIDES: unknown key {key!r}; available here: {sorted(node) if isinstance(node, dict) else 'none'}")
+        node[parts[-1]] = _coerce_like(node[parts[-1]], value, key)
+    return hp_overrides
+
+
+_HP_OVERRIDES = apply_overrides(os.environ.get("R2T_OVERRIDES", ""))
+
+
+# --------------------------------------------------------------------------- #
+# Text replay (R2T_TEXT_REPLAY*, Round 5): rows of a text_to_text dataset mixed into every epoch of a phase so that the decoder keeps the long-form
+# writing it learned there. Off by default.
+# --------------------------------------------------------------------------- #
+T2T_DATA_DIR = os.environ.get("R2T_T2T_DATA_DIR", os.path.join(SCRATCH_DIR, "text_to_text_data"))
+TEXT_REPLAY_TAG = os.environ.get("R2T_TEXT_REPLAY_TAG", "long")
+TEXT_REPLAY_PREFIX = "t2t_"          # replayed rows are named t2t_<source>: this script has its own sources called logi_glue and gsm8k
+TEXT_REPLAY_POOL = int(os.environ.get("R2T_TEXT_REPLAY_POOL", str(t2t_replay.DEFAULT_POOL_CAP)))
+
+
+def parse_text_replay(raw_fraction, raw_sources, meta):
+    """None when off, else {"fraction": f, "sources": [names]}; a bad value raises (a typo must not silently turn the mix off)."""
+    if raw_fraction is None or not str(raw_fraction).strip():
+        return None
+    try:
+        fraction = float(raw_fraction)
+    except ValueError:
+        raise ValueError(f"R2T_TEXT_REPLAY must be a number such as 0.25, got {raw_fraction!r}") from None
+    if fraction == 0:
+        return None
+    if not 0 < fraction <= 2:
+        raise ValueError(f"R2T_TEXT_REPLAY must be between 0 and 2 (text rows per row of the phase), got {raw_fraction!r}")
+    return {"fraction": fraction, "sources": t2t_replay.parse_sources("R2T_TEXT_REPLAY_SOURCES", raw_sources, meta, default=t2t_replay.default_sources_text(meta))}
+
+
+TEXT_REPLAY_META = t2t_replay.meta_for(T2T_DATA_DIR, TEXT_REPLAY_TAG)
+TEXT_REPLAY = parse_text_replay(os.environ.get("R2T_TEXT_REPLAY"), os.environ.get("R2T_TEXT_REPLAY_SOURCES"), TEXT_REPLAY_META)
+
+
+# --------------------------------------------------------------------------- #
+# The text layer (text_escape.py; Round 5): the character space this phase trains in follows the weights it starts from
+# --------------------------------------------------------------------------- #
+_LAYER = {}
+
+
+def own_weights_exist():
+    return bool(find_weights(f"{STAGE_PREFIX}_expert_registry", "best") or find_weights(f"{STAGE_PREFIX}_expert_registry", "latest"))
+
+
+def start_weights():
+    """(prefix, label) of the weights this phase starts from: its own when it has some (a resume), else its predecessor phase's, else R2T_INIT_PREFIX
+    (the first phase), else (None, 'a fresh start')."""
+    if own_weights_exist():
+        return STAGE_PREFIX, f"this phase's own {STAGE_PREFIX}_* weights"
+    pred = PHASE_CFG["predecessor"]
+    if pred is not None:
+        return phase_prefix(pred), f"phase {pred}'s {phase_prefix(pred)}_* weights"
+    if INIT_PREFIX:
+        return INIT_PREFIX, f"{INIT_PREFIX}_* (R2T_INIT_PREFIX)"
+    return None, "a fresh start"
+
+
+def text_layer():
+    """None (the layer is off) or {'version': 'v1', 'digits': bool}. R2T_TEXT_ESCAPE unset follows the marker beside the starting weights
+    (<prefix>_text_escape.json, written by text_to_text.py, ocr_to_text.py and this script); an explicit value that contradicts them raises."""
+    if "layer" not in _LAYER:
+        prefix, label = start_weights()
+        _LAYER["layer"] = text_escape.resolve_layer("R2T_TEXT_ESCAPE", os.environ.get("R2T_TEXT_ESCAPE"), os.environ.get("R2T_TEXT_ESCAPE_DIGITS"),
+                                                    text_escape.read_marker(WEIGHTS_DIR, prefix), label)
+    return _LAYER["layer"]
+
+
+def reset_text_layer():
+    _LAYER.clear()
+
+
+def display_text(text):
+    """Text as a person should read it (the layer undone when it is on); only for logs."""
+    return text_escape.unescape(text) if (text and text_layer()) else text
+
+
+def rows_to_layer(rows):
+    """The compiled datasets are stored as they were built, in plain text (they hold images and take hours to rebuild); with the layer on, the
+    questions, answers and aliases are written in its character space as the rows are loaded. Trajectories are long and are converted where they are
+    used (row_trajectory), not here. Shallow copies: images are shared. Off: the rows are returned unchanged."""
+    layer = text_layer()
+    if not layer:
+        return rows
+    out = []
+    for r in rows:
+        r = dict(r)
+        r["input"] = text_escape.convert(r["input"], None, layer)
+        r["target"] = text_escape.convert(r["target"], None, layer)
+        r["aux"] = text_escape.convert_aliases(r.get("aux", ""), None, layer)
+        out.append(r)
+    return out
+
+
+def text_replay_row(r):
+    """A t2t_replay row with the fields this script's rows carry (no image, no trajectory) and the flag the training loop looks at."""
+    return {**r, "row_id": None, "trajectory": "", "traj_answer": "", "text_replay": True}
+
+
+def row_trajectory(row):
+    """(worked solution, its final answer) of a row, in the phase's character space."""
+    text, answer = row.get("trajectory") or "", row.get("traj_answer") or ""
+    layer = text_layer()
+    if not layer:
+        return text, answer
+    return text_escape.convert(text, None, layer), text_escape.convert(answer, None, layer)
 
 
 # --------------------------------------------------------------------------- #
@@ -503,22 +937,55 @@ def find_weights(component, tag):
     return min(files, key=key) if tag == "best" else max(files, key=key)
 
 
+def _is_schema_mismatch(e):
+    """A checkpoint whose parameters differ from the current architecture (a flag such as the FFN gate, extra decoder layers or the
+    VAE changes the set of keys). Normal and recoverable: never a reason to delete the file."""
+    msg = str(e)
+    return ("Missing key(s) in state_dict" in msg or "Unexpected key(s) in state_dict" in msg
+            or "Expert name/order mismatch" in msg)
+
+
+def _looks_corrupt(e):
+    """True only for a file that is really unreadable (a truncated or damaged write). Anything else, including an error nobody
+    anticipated, is raised and the file is kept: before Round 1 of CHANGELOG_reasoning_to_text.md this script deleted a weight
+    file on ANY load error, which would have destroyed a text_to_text checkpoint over a schema mismatch."""
+    msg = str(e)
+    if "Weights only load failed" in msg or "Unsupported global" in msg:
+        return False        # a valid file that the safe unpickler refuses (newer torch): not damage
+    if isinstance(e, (EOFError, IndexError, pickle.UnpicklingError, zipfile.BadZipFile)):
+        return True         # IndexError: torch.load on a truncated or garbage pickle stream ("pop from empty list")
+    return any(m in msg for m in ("PytorchStreamReader", "not a zip archive", "unexpected EOF", "Unexpected end of",
+                                  "invalid load key", "failed finding central directory"))
+
+
+def _load_tolerant(module, path, device):
+    """module.load_weights(path), and on a pure schema mismatch a retry with strict=False (matching keys load, new parameters keep
+    their fresh initialisation). Returns whatever load_weights returns."""
+    try:
+        return module.load_weights(path, map_location=device)
+    except Exception as e:
+        if not _is_schema_mismatch(e):
+            raise
+        print(f"[reasoning] {os.path.basename(path)}'s schema does not match the current architecture ({str(e)[:160]}); "
+              f"retrying with strict=False instead of treating this as corruption")
+        return module.load_weights(path, map_location=device, strict=False)
+
+
 def _load_weights_with_fallback(module, component, device):
-    """Try 'latest' then 'best' for this component, loading into ``module``
-    via its own ``load_weights``. Corrupt files are deleted as they're
-    found rather than crashing the run outright. Returns (path,
-    load_weights' return value), or (None, None) if neither tag loads --
-    for ExpertRegistry that return value is the embedded ``extra``
-    training-state payload (see ExpertRegistry.store_weights), None for
-    everything else. See any other script's identical function for the
-    full rationale."""
+    """Try 'latest' then 'best' for this component, loading into ``module`` via its own ``load_weights`` (a schema mismatch is
+    loaded with strict=False, see _load_tolerant). Only a file that is really corrupt (_looks_corrupt) is deleted, and the next
+    tag is tried; any other error is raised with the file kept. Returns (path, load_weights' return value), or (None, None) if
+    no tag exists -- for ExpertRegistry that return value is the embedded ``extra`` training-state payload (see
+    ExpertRegistry.store_weights), None for everything else."""
     for tag in ("latest", "best"):
         path = find_weights(component, tag)
         if not path:
             continue
         try:
-            return path, module.load_weights(path, map_location=device)
+            return path, _load_tolerant(module, path, device)
         except Exception as e:
+            if not _looks_corrupt(e):
+                raise
             print(f"[resume] {os.path.basename(path)} is unreadable ({e}); "
                   f"deleting it and trying an older checkpoint")
             try:
@@ -614,6 +1081,79 @@ def _atomic_torch_save(obj, path, retries=3, backoff_seconds=5.0):
     raise last_err
 
 
+# R2T_CKPT_MAX_FAILS=n (default 0 = off, as before) and R2T_CKPT_PREFLIGHT_GB=g (default 0 = off): the checkpoint guards of text_to_text.py
+# (CHANGELOG_text_to_text.md Round 31) for this stage. save_checkpoint swallows a save that fails after its own retries, so a full disk or an
+# exhausted quota is survived silently: the f1 run of text_to_text trained 12 epochs over 18 hours and kept nothing after its first checkpoint.
+# With n > 0 the n-th CONSECUTIVE failed save raises; with g > 0, rank 0 writes and deletes g GB in the weights folder before training so a
+# folder that cannot hold a checkpoint stops the job in its first minute (statvfs does not show a GPFS quota; real bytes do). Independent of both,
+# a stage whose LAST save failed is not completed: its files on disk are older than the end of training.
+def _parse_nonneg_number(name, raw, integer=False):
+    raw = (raw or "").strip()
+    if not raw:
+        return 0
+    kind = "integer" if integer else "number"
+    try:
+        val = int(raw) if integer else float(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a non-negative {kind}, got {raw!r}")
+    if val < 0:
+        raise ValueError(f"{name} must be a non-negative {kind}, got {raw!r}")
+    return val
+
+
+CKPT_MAX_FAILS = _parse_nonneg_number("R2T_CKPT_MAX_FAILS", os.environ.get("R2T_CKPT_MAX_FAILS"), integer=True)
+CKPT_PREFLIGHT_GB = _parse_nonneg_number("R2T_CKPT_PREFLIGHT_GB", os.environ.get("R2T_CKPT_PREFLIGHT_GB"))
+CKPT_STATE = {"consecutive": 0, "total": 0}       # this process's save_checkpoint calls: failures in a row since the last success, and in all
+
+
+def checkpoint_space_preflight(directory, gigabytes, chunk_mb=256):
+    """Write `gigabytes` GB of zeros into `directory` (fsynced, then deleted); a RuntimeError names the cause when the filesystem cannot take them."""
+    if not gigabytes:
+        return
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, f".ckpt_preflight_{os.getpid()}.tmp")
+    chunk = b"\0" * (chunk_mb * 1024 * 1024)
+    n_chunks = max(1, int(gigabytes * 1024 / chunk_mb))
+    try:
+        with open(path, "wb") as f:
+            for _ in range(n_chunks):
+                f.write(chunk)
+            f.flush()
+            os.fsync(f.fileno())
+    except OSError as e:
+        raise RuntimeError(f"[checkpoint] preflight: writing {gigabytes} GB into {directory} failed ({e}); a checkpoint could not be saved here, so the job "
+                           f"is stopped before it trains. Free space or quota (a checkpoint set is several GB and a save needs the old and the new one) "
+                           f"and resubmit.") from e
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    print(f"[checkpoint] preflight: {gigabytes} GB written to and removed from {directory}: the weights folder can take a checkpoint")
+
+
+def _checkpoint_failed(err, where):
+    """Count one failed save; raises when the run of failures has reached R2T_CKPT_MAX_FAILS; otherwise returns the suffix of the log line."""
+    CKPT_STATE["consecutive"] += 1
+    CKPT_STATE["total"] += 1
+    if CKPT_MAX_FAILS and CKPT_STATE["consecutive"] >= CKPT_MAX_FAILS:
+        raise RuntimeError(f"[checkpoint] {CKPT_STATE['consecutive']} consecutive checkpoint saves failed (R2T_CKPT_MAX_FAILS={CKPT_MAX_FAILS}); the last "
+                           f"at {where}: {err}. A full disk or an exhausted quota is the usual cause. The files on disk are from the last successful "
+                           f"save; free the space and resubmit the same command to resume from them.") from err
+    return f" ({CKPT_STATE['consecutive']} in a row; the job stops at {CKPT_MAX_FAILS})" if CKPT_MAX_FAILS else ""
+
+
+def _checkpoint_ok():
+    CKPT_STATE["consecutive"] = 0
+
+
+def _require_last_checkpoint_saved():
+    """Called at the end of a stage, before the training state is stripped and the stage is reported complete."""
+    if CKPT_STATE["consecutive"] > 0:
+        raise RuntimeError(f"the last {CKPT_STATE['consecutive']} checkpoint save(s) of this stage failed ({CKPT_STATE['total']} in all): the weights on disk are "
+                           f"older than the end of training, so the stage is NOT marked complete. Free the space or quota and resubmit the same command.")
+
+
 def save_checkpoint(prefix, model, optimizer, epoch, batch, global_step, best_val_loss,
                     val_loss=None, epoch_complete=False, rl_baseline=0.0):
     """Persist ``combine``/``router``/``expert_registry`` (the *whole*
@@ -696,10 +1236,13 @@ def save_checkpoint(prefix, model, optimizer, epoch, batch, global_step, best_va
             _prune_other_tagged_files(f"{prefix}_router", tag, rtp)
             _prune_other_tagged_files(f"{prefix}_expert_registry", tag, erp)
     except (RuntimeError, OSError) as e:
+        suffix = _checkpoint_failed(e, f"epoch {epoch} batch {batch} step {global_step}")
         print(f"[checkpoint] save_checkpoint failed at epoch {epoch} batch {batch} "
               f"step {global_step} even after retries ({e}); skipping this "
               f"checkpoint and continuing training -- will try again at the "
-              f"next interval.")
+              f"next interval." + suffix)
+    else:
+        _checkpoint_ok()
 
 
 # --------------------------------------------------------------------------- #
@@ -742,6 +1285,17 @@ def _try_float(s):
         return float(str(s).replace(",", "").replace("%", "").strip())
     except (TypeError, ValueError):
         return None
+
+
+def numeric_exact_match(prediction, gold_answers):
+    """Equal as numbers (7 == 7.0, 1,234 == 1234 after the dataset loader strips commas), else equal as normalised strings."""
+    pred_num = _try_float(prediction)
+    if pred_num is not None:
+        for g in gold_answers:
+            gold_num = _try_float(g)
+            if gold_num is not None and abs(pred_num - gold_num) < 1e-6:
+                return True
+    return exact_match(prediction, gold_answers)
 
 
 def close_match(prediction, gold_answers, tol=0.05):
@@ -790,6 +1344,9 @@ def compute_reward_metric(source, pred_text, target_text, aux):
     gradient (it's a python float), only the sampled generation's
     log-probability does, per the standard REINFORCE/score-function
     estimator. Also used for pure logging/validation (evaluate_rewards)."""
+    if text_layer():          # judged on the plain text (the layer only changes how characters are written), as text_to_text.py does
+        pred_text, target_text = text_escape.unescape(pred_text), text_escape.unescape(target_text)
+        aux = text_escape.unescape_aliases(aux or "")
     aliases = [a for a in (aux or "").split("|") if a]
     gold = aliases if aliases else [target_text]
     if source == "numinamath":
@@ -800,7 +1357,21 @@ def compute_reward_metric(source, pred_text, target_text, aux):
         if close_match(pred_text, gold):
             return 1.0
         return max((rouge_l_f1(pred_text, g) for g in gold), default=0.0)
-    # logi_glue (binary accuracy), geoqa/truthfulqa (exact match), and
+    if source in ("gsm8k", "rendered_math"):
+        # GSM8K answers are exact integers: numeric equality (7 == 7.0), no tolerance.
+        return 1.0 if numeric_exact_match(pred_text, gold) else 0.0
+    if source == "chartqa":
+        return 1.0 if close_match(pred_text, gold) else 0.0       # ChartQA's relaxed accuracy: 5% on numbers, else exact
+    # the v2 sources (CHANGELOG_r2t_data.md): worked-solution math sets and the RL math sets by a LaTeX-normalised number / string match; the financial-report sets
+    # (FinQA, TAT-QA, TAT-DQA and their rendered pages) by numbers within 1 % with the scale words ignored; the ten-answer image sets by VQA accuracy
+    if source in r2t_data.MATH_ANSWER_SOURCES:
+        return r2t_data.math_answer_match(pred_text, gold)
+    if source in r2t_data.TAT_SOURCES:
+        return r2t_data.tat_match(pred_text, gold)
+    if source in ("vqav2", "textvqa"):
+        pred = normalize_answer(pred_text)
+        return min(1.0, sum(1 for a in gold if normalize_answer(a) == pred) / 3.0) if pred else 0.0
+    # logi_glue (binary accuracy), geoqa/truthfulqa/docvqa (exact match), and
     # commonsenseqa (MCQ accuracy -- target is already just the gold
     # option's letter, see _format_mcq/_mcq_answer_letter in
     # image_to_text.py's identical scheme) all collapse to exact_match.
@@ -824,6 +1395,26 @@ class SpmCodec:
         return torch.tensor([ids], dtype=torch.long, device=device)
 
 
+class RowCodec:
+    """A drop-in for SpmCodec (encode_target, max_len) that also gives a replayed text row its own, longer token cap (for_row): a worked solution
+    of 400 tokens cut at 32 would teach the decoder to stop after 30 tokens. Rows of the phase's own sources use the short codec, as before."""
+
+    def __init__(self, max_len, caps=None):
+        self.short = SpmCodec(max_len=max_len)
+        self.max_len = max_len
+        self.longs = {src: SpmCodec(max_len=cap) for src, cap in (caps or {}).items()}
+
+    @property
+    def sp(self):
+        return self.short.sp
+
+    def encode_target(self, text, device):
+        return self.short.encode_target(text, device)
+
+    def for_row(self, row):
+        return self.longs.get(row.get("source"), self.short)
+
+
 # --------------------------------------------------------------------------- #
 # Row helpers + image loading + MCQ formatting (mirrors image_to_text.py)
 # --------------------------------------------------------------------------- #
@@ -832,14 +1423,152 @@ def _truncate_words(text, max_words):
     return " ".join(words[:max_words]) if len(words) > max_words else text
 
 
-def _mkrow(question, answers, source, image=None, row_id=None):
-    question = _truncate_words(str(question).strip(), HYPERPARAMS["global"]["max_input_len"])
+def input_len_cap(source):
+    g = HYPERPARAMS["global"]
+    return g["max_input_len_overrides"].get(source, g["max_input_len"])
+
+
+def _mkrow(question, answers, source, image=None, row_id=None, trajectory="", traj_answer=""):
+    question = _truncate_words(str(question).strip(), input_len_cap(source))
     answers = [str(a).strip() for a in answers if a is not None and str(a).strip()]
     if not question or not answers:
         return None
     return {"input": question, "target": answers[0], "source": source,
            "aux": "|".join(dict.fromkeys(answers)), "image": image,
-           "row_id": row_id, "trajectory": "", "traj_answer": ""}
+           "row_id": row_id, "trajectory": trajectory or "", "traj_answer": traj_answer or ""}
+
+
+def extract_boxed(text):
+    """The content of the last \\boxed{...} in `text` (braces balanced), or None. NuminaMath-CoT solutions end with one."""
+    start = text.rfind("\\boxed{")
+    if start < 0:
+        return None
+    i, depth, out = start + len("\\boxed{"), 1, []
+    while i < len(text):
+        c = text[i]
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return "".join(out).strip() or None
+        out.append(c)
+        i += 1
+    return None
+
+
+def _as_pil(img):
+    """A row's image as a PIL image: PIL stays, a {"bytes": ...} dict (rendered pages, or an arrow struct) is decoded."""
+    if img is None:
+        return None
+    if isinstance(img, img2t_data.ImageRef):               # the v2 stores: a pointer into images.bin
+        return img.pil()
+    if isinstance(img, dict):
+        if img.get("bytes") is None:
+            return None
+        from PIL import Image
+        return Image.open(io.BytesIO(img["bytes"]))
+    return img
+
+
+def image_group(img):
+    """A fingerprint of a row's image (MD5 of a 16 x 16 grey thumbnail), "" for a row without one. The questions of one DocVQA page, one chart or
+    one diagram all carry the same image; the train/validation split keeps rows with the same fingerprint on the same side (split_by_group), so
+    the validation loss is not measured on pages the model has trained on."""
+    pil = _as_pil(img)
+    if pil is None:
+        return ""
+    try:
+        return hashlib.md5(pil.convert("L").resize((16, 16)).tobytes()).hexdigest()[:16]
+    except Exception:
+        return ""
+
+
+def split_by_group(rows, val_fraction, rng):
+    """(train_rows, val_rows) of one source: about `val_fraction` of the rows go to validation, whole groups at a time (rows with the same
+    "group"); a row without a group is its own group, so a source with no images is split row by row exactly as before. `rng` shuffles
+    the groups (deterministic for a seeded random.Random)."""
+    groups = {}
+    for i, r in enumerate(rows):
+        groups.setdefault(r.get("group") or f"__row{i}", []).append(r)
+    keys = sorted(groups)
+    rng.shuffle(keys)
+    target = max(1, int(len(rows) * val_fraction))
+    train_rows, val_rows = [], []
+    for k in keys:
+        (val_rows if len(val_rows) < target else train_rows).extend(groups[k])
+    return train_rows, val_rows
+
+
+def _load_doc_image_tensor(img, size):
+    """PIL image -> float tensor [1, 3, size, size] in [0, 1], resized to fit preserving the aspect ratio and padded with white,
+    exactly as ocr_to_text.py / enc_pre.py do (the frozen OCR encoder was pretrained on pages built that way)."""
+    from PIL import Image
+    import numpy as np
+
+    img = img.convert("RGB")
+    w, h = img.size
+    scale = size / max(w, h)
+    img = img.resize((max(1, round(w * scale)), max(1, round(h * scale))))
+    canvas = Image.new("RGB", (size, size), (255, 255, 255))
+    canvas.paste(img, (0, 0))
+    arr = torch.from_numpy(np.asarray(canvas, dtype="float32") / 255.0)
+    return arr.permute(2, 0, 1).unsqueeze(0)
+
+
+def _row_image_tensor(row, image_size, device):
+    """The row's image as a batch-of-one tensor on `device`, tagged with the encoder it belongs to (`.modality` = "ocr" for
+    document pages, "vision" for everything else), or None for a text row."""
+    img = _as_pil(row.get("image"))
+    if img is None:
+        return None
+    if row["source"] in OCR_IMAGE_SOURCES:
+        t = _load_doc_image_tensor(img, HYPERPARAMS["global"]["doc_image_size"]).to(device)
+        t.modality = "ocr"
+    else:
+        t = _load_image_tensor(img, image_size).to(device)
+        t.modality = "vision"
+    return t
+
+
+def _wrap_lines(draw, text, font, max_width):
+    lines = []
+    for para in text.split("\n"):
+        cur = ""
+        for w in para.split():
+            cand = w if not cur else cur + " " + w
+            if draw.textlength(cand, font=font) <= max_width:
+                cur = cand
+            else:
+                if cur:
+                    lines.append(cur)
+                cur = w
+        lines.append(cur)
+    return lines
+
+
+def render_page(text, size=896, font_px=22, margin=40):
+    """Render `text` as black text on a white page. Returns {"bytes": PNG, "path": None}, or None when the text does not fit on one
+    page (a row whose page is cut off would be unanswerable, so it is dropped). Stored as PNG bytes so thousands of rendered rows
+    do not sit in memory as full-size images."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    try:
+        font = ImageFont.load_default(size=font_px)
+    except TypeError:                      # Pillow before 10.1 has no sized default font
+        font = ImageFont.load_default()
+        font_px = 11
+    img = Image.new("RGB", (size, size), "white")
+    draw = ImageDraw.Draw(img)
+    lines = _wrap_lines(draw, text, font, size - 2 * margin)
+    line_h = font_px + 6
+    if margin + len(lines) * line_h > size - margin:
+        return None
+    for i, line in enumerate(lines):
+        draw.text((margin, margin + i * line_h), line, fill="black", font=font)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return {"bytes": buf.getvalue(), "path": None}
 
 
 _MCQ_LETTERS = "ABCDEFGH"
@@ -872,12 +1601,36 @@ def _mcq_answer_letter(answer, choices):
     return None
 
 
+def _switch01(name, raw):
+    text = (raw or "").strip()
+    if text in ("", "0"):
+        return False
+    if text == "1":
+        return True
+    raise ValueError(f"{name} must be 0 or 1, got {raw!r}")
+
+
+FULL_RES = _switch01("R2T_FULL_RES", os.environ.get("R2T_FULL_RES"))
+FULL_RES_MAX_SIDE = int(os.environ.get("R2T_FULL_RES_MAX_SIDE") or 1024)
+if FULL_RES_MAX_SIDE < 64:
+    raise ValueError("R2T_FULL_RES_MAX_SIDE must be at least 64")
+if os.environ.get("R2T_FULL_RES_MAX_SIDE") and not FULL_RES:
+    raise ValueError("R2T_FULL_RES_MAX_SIDE set without R2T_FULL_RES=1 (it would be silently ignored)")
+
+
 def _load_image_tensor(img, size):
     """See image_to_text.py's identical function for the full rationale."""
     from PIL import Image
     import numpy as np
 
-    img = img.convert("RGB").resize((size, size))
+    img = img.convert("RGB")
+    if FULL_RES:                   # R2T_FULL_RES=1 (as IMG2T_FULL_RES in image_to_text.py): the image's own size and aspect ratio, at most FULL_RES_MAX_SIDE on a side
+        w, h = img.size
+        if max(w, h) > FULL_RES_MAX_SIDE:
+            scale = FULL_RES_MAX_SIDE / float(max(w, h))
+            img = img.resize((max(1, int(round(w * scale))), max(1, int(round(h * scale)))))
+    else:
+        img = img.resize((size, size))
     arr = torch.from_numpy(np.asarray(img, dtype="float32") / 255.0)
     return arr.permute(2, 0, 1).unsqueeze(0)
 
@@ -935,22 +1688,59 @@ def load_logi_glue(cap):
 
 
 def load_numinamath(cap):
+    """NuminaMath-CoT, as a seeded reservoir sample of `cap` rows (None = all of the ~860k). The target is the final \\boxed{} answer
+    (rows without one are dropped) and the dataset's own chain-of-thought solution is the trajectory, so no Qwen generation is
+    needed for these rows. Before Round 1 of CHANGELOG_reasoning_to_text.md the target was the whole solution, cut to 32 tokens."""
     from datasets import load_dataset
 
     ds = load_dataset(NUMINAMATH_HF, split="train", streaming=True, cache_dir=HF_CACHE)
-    rows = []
+    rng = random.Random(HYPERPARAMS["global"]["seed"])
+    rows, seen = [], 0
     for r in ds:
         question = r.get("problem") or r.get("question")
-        answer = r.get("solution")
-        if not question or not answer:
+        solution = r.get("solution")
+        if not question or not solution:
             continue
-        row = _mkrow(question, [answer], "numinamath")
+        answer = extract_boxed(solution)
+        if not answer:
+            continue
+        row = _mkrow(question, [answer], "numinamath", trajectory=solution, traj_answer=answer)
+        if row is None:
+            continue
+        seen += 1
+        if cap is None or len(rows) < cap:
+            rows.append(row)
+        else:
+            j = rng.randrange(seen)
+            if j < cap:
+                rows[j] = row
+    print(f"[data]   numinamath: kept {len(rows)} of {seen} rows with a boxed answer")
+    if not rows:
+        raise RuntimeError("numinamath yielded no usable rows")
+    return rows
+
+
+def load_gsm8k(cap):
+    """GSM8K train (grade-school word problems). The target is the number after '####'; the worked solution (calculator
+    annotations removed) is the trajectory."""
+    from datasets import load_dataset
+
+    ds = load_dataset(GSM8K_HF, "main", split="train", cache_dir=HF_CACHE)
+    rows = []
+    for r in ds:
+        question, full = r.get("question"), r.get("answer")
+        if not question or not full or "####" not in full:
+            continue
+        chain, _, final = full.rpartition("####")
+        final = final.strip().replace(",", "")
+        chain = re.sub(r"<<.*?>>", "", chain).strip()
+        row = _mkrow(question, [final], "gsm8k", trajectory=chain, traj_answer=final)
         if row:
             rows.append(row)
         if cap is not None and len(rows) >= cap:
             break
     if not rows:
-        raise RuntimeError("numinamath yielded no usable rows")
+        raise RuntimeError("gsm8k yielded no usable rows")
     return rows
 
 
@@ -1092,12 +1882,201 @@ def load_commonsenseqa(cap):
     return rows
 
 
+def load_docvqa(cap):
+    """DocVQA (the extractive baseline of the OCR phase); identical to ocr_to_text.py's loader."""
+    from datasets import load_dataset
+
+    rows = []
+    for split in ("validation", "train"):
+        try:
+            ds = load_dataset(DOCVQA_HF, DOCVQA_CONFIG, split=split, streaming=True, cache_dir=HF_CACHE)
+        except Exception as e:
+            print(f"[data] SKIP docvqa split '{split}' ({e})")
+            continue
+        n = 0
+        for r in ds:
+            img, question = r.get("image"), r.get("question")
+            answers = r.get("answers") or ([r["answer"]] if r.get("answer") else [])
+            if img is None or not question or not answers:
+                continue
+            row = _mkrow(question, answers, "docvqa", image=img)
+            if row:
+                rows.append(row)
+                n += 1
+            if cap is not None and len(rows) >= cap:
+                break
+        print(f"[data]   docvqa[{split}]: {n} rows")
+        if cap is not None and len(rows) >= cap:
+            break
+    if not rows:
+        raise RuntimeError("docvqa yielded no usable rows")
+    return rows
+
+
+def _split_question(text):
+    """A logi_glue prompt -> (page text, short question). The context goes on the page; the 'Question: ... Options ...' tail stays
+    as the text question. A prompt without that marker goes entirely on the page."""
+    marker = "\nQuestion:"
+    if marker in text:
+        page, q = text.split(marker, 1)
+        return page.strip(), "Question:" + q
+    return text, "Answer the question about the page."
+
+
+def _render_rows(src_rows, source, cap, split_fn):
+    rng = random.Random(HYPERPARAMS["global"]["seed"] + 7)
+    order = list(range(len(src_rows)))
+    rng.shuffle(order)
+    size = HYPERPARAMS["global"]["doc_image_size"]
+    rows = []
+    for i in order:
+        r = src_rows[i]
+        page_text, question = split_fn(r["input"])
+        png = render_page(page_text, size=size)
+        if png is None:
+            continue
+        row = _mkrow(question, [r["target"]], source, image=png, trajectory=r.get("trajectory", ""),
+                     traj_answer=r.get("traj_answer", ""))
+        if row:
+            rows.append(row)
+        if cap is not None and len(rows) >= cap:
+            break
+    return rows
+
+
+def load_rendered_logic(cap):
+    """Text-phase logic problems rendered onto OCR pages (synthetic: exact labels, no download). The same questions are seen as text
+    in phase 1 and as page images in phase 2."""
+    rows = _render_rows(load_logi_glue(None), "rendered_logic", cap, _split_question)
+    if not rows:
+        raise RuntimeError("rendered_logic yielded no usable rows")
+    print(f"[data]   rendered_logic: {len(rows)} pages")
+    return rows
+
+
+def load_rendered_math(cap):
+    """GSM8K problems rendered onto OCR pages; the text question just points at the page."""
+    rows = _render_rows(load_gsm8k(None), "rendered_math", cap,
+                        lambda t: (t, "Solve the problem on the page. Reply with only the final number."))
+    if not rows:
+        raise RuntimeError("rendered_math yielded no usable rows")
+    print(f"[data]   rendered_math: {len(rows)} pages")
+    return rows
+
+
+def load_chartqa(cap):
+    from datasets import load_dataset
+
+    rows = []
+    for split in ("train", "val"):
+        try:
+            ds = load_dataset(CHARTQA_HF, split=split, streaming=True, cache_dir=HF_CACHE)
+        except Exception as e:
+            print(f"[data] SKIP chartqa split '{split}' ({e})")
+            continue
+        n = 0
+        for r in ds:
+            img = r.get("image")
+            question = r.get("query") or r.get("question")
+            label = r.get("label")
+            if label is None:
+                label = r.get("answer")
+            answers = label if isinstance(label, list) else ([label] if label else [])
+            if img is None:
+                continue
+            row = _mkrow(question, answers, "chartqa", image=img)
+            if row:
+                rows.append(row)
+                n += 1
+            if cap is not None and len(rows) >= cap:
+                break
+        print(f"[data]   chartqa[{split}]: {n} rows")
+        if cap is not None and len(rows) >= cap:
+            break
+    if not rows:
+        raise RuntimeError("chartqa yielded no usable rows")
+    return rows
+
+
+def load_ai2d(cap):
+    from datasets import load_dataset
+
+    try:
+        ds = load_dataset(AI2D_HF, split="test", streaming=True, cache_dir=HF_CACHE)
+    except Exception as e:
+        raise RuntimeError(f"could not load '{AI2D_HF}' ({e})") from e
+    rows = []
+    for r in ds:
+        img, question = r.get("image"), r.get("question")
+        choices = r.get("options") or r.get("choices")
+        answer = r.get("answer")
+        if answer is None:
+            answer = r.get("correct_answer")
+        if not question or not choices or answer is None or img is None:
+            continue
+        letter = _mcq_answer_letter(answer, choices)
+        if letter is None:
+            continue
+        row = _mkrow(_format_mcq(question, choices), [letter], "ai2d", image=img)
+        if row:
+            rows.append(row)
+        if cap is not None and len(rows) >= cap:
+            break
+    if not rows:
+        raise RuntimeError("ai2d yielded no usable rows")
+    return rows
+
+
+def load_scienceqa(cap):
+    from datasets import load_dataset
+
+    rows = []
+    for split in ("train", "validation"):
+        try:
+            ds = load_dataset(SCIENCEQA_HF, split=split, streaming=True, cache_dir=HF_CACHE)
+        except Exception as e:
+            print(f"[data] SKIP scienceqa split '{split}' ({e})")
+            continue
+        n = 0
+        for r in ds:
+            img = r.get("image")
+            if img is None:
+                continue     # text-only ScienceQA rows are not usable in the image phase
+            question, choices, answer = r.get("question"), r.get("choices"), r.get("answer")
+            if not question or not choices or answer is None:
+                continue
+            letter = _mcq_answer_letter(answer, choices)
+            if letter is None:
+                continue
+            hint = r.get("hint")
+            q_text = f"{question}\n{hint}" if hint else question
+            row = _mkrow(_format_mcq(q_text, choices), [letter], "scienceqa", image=img)
+            if row:
+                rows.append(row)
+                n += 1
+            if cap is not None and len(rows) >= cap:
+                break
+        print(f"[data]   scienceqa[{split}]: {n} rows")
+        if cap is not None and len(rows) >= cap:
+            break
+    if not rows:
+        raise RuntimeError("scienceqa yielded no usable rows")
+    return rows
+
+
 SOURCE_LOADERS = {
     "logi_glue": lambda cfg: load_logi_glue(cfg["data"]["logi_glue_cap"]),
     "numinamath": lambda cfg: load_numinamath(cfg["data"]["numinamath_cap"]),
-    "geoqa": lambda cfg: load_geoqa(cfg["data"]["geoqa_cap"]),
+    "gsm8k": lambda cfg: load_gsm8k(cfg["data"]["gsm8k_cap"]),
     "truthfulqa": lambda cfg: load_truthfulqa(cfg["data"]["truthfulqa_cap"]),
     "commonsenseqa": lambda cfg: load_commonsenseqa(cfg["data"]["commonsenseqa_cap"]),
+    "docvqa": lambda cfg: load_docvqa(cfg["data"]["docvqa_cap"]),
+    "rendered_logic": lambda cfg: load_rendered_logic(cfg["data"]["rendered_cap"]),
+    "rendered_math": lambda cfg: load_rendered_math(cfg["data"]["rendered_cap"]),
+    "geoqa": lambda cfg: load_geoqa(cfg["data"]["geoqa_cap"]),
+    "ai2d": lambda cfg: load_ai2d(cfg["data"]["ai2d_cap"]),
+    "scienceqa": lambda cfg: load_scienceqa(cfg["data"]["scienceqa_cap"]),
+    "chartqa": lambda cfg: load_chartqa(cfg["data"]["chartqa_cap"]),
 }
 
 
@@ -1112,7 +2091,8 @@ def compile_dataset():
     os.makedirs(DATA_DIR, exist_ok=True)
 
     all_rows = []
-    for name, loader in SOURCE_LOADERS.items():
+    for name in PHASE_CFG["sources"]:
+        loader = SOURCE_LOADERS[name]
         try:
             rows = loader(HYPERPARAMS)
             print(f"[data] {name}: {len(rows)} rows")
@@ -1134,6 +2114,10 @@ def compile_dataset():
             f"Source(s) {sorted(unclassified)} aren't in REASONING_SOURCES or "
             f"NO_REASONING_SOURCES -- classify them before training (see module "
             f"docstring's task list).")
+
+    # Rows of one page / chart / diagram share a "group" so the split below can keep them on one side (image_group).
+    for row in all_rows:
+        row["group"] = image_group(row.get("image"))
 
     # Inbuilt shuffling of the entire compiled dataset (interleaves sources).
     random.Random(HYPERPARAMS["global"]["seed"]).shuffle(all_rows)
@@ -1169,11 +2153,12 @@ def split_dataset():
     print("[data] per-source train/val split:")
     for source, srows in sorted(by_source.items()):
         rng.shuffle(srows)
-        n_val = max(1, int(len(srows) * val_frac))
-        val_rows.extend(srows[:n_val])
-        train_rows.extend(srows[n_val:])
-        print(f"[data]   {source}: {len(srows) - n_val} train / {n_val} val "
-              f"({len(srows)} total)")
+        src_train, src_val = split_by_group(srows, val_frac, rng)
+        val_rows.extend(src_val)
+        train_rows.extend(src_train)
+        shared = ({r["group"] for r in src_train if r.get("group")} & {r["group"] for r in src_val if r.get("group")})
+        print(f"[data]   {source}: {len(src_train)} train / {len(src_val)} val "
+              f"({len(srows)} total; images in both splits: {len(shared)})")
 
     rng.shuffle(train_rows)
     rng.shuffle(val_rows)
@@ -1182,12 +2167,106 @@ def split_dataset():
     print(f"[data] split -> train={len(train_rows)} val={len(val_rows)}")
 
 
+_V2_ENV = {}
+
+
+def v2_env():
+    """The r2t_data.Env of the v2 mixes: the Hub (plain HTTP downloads, retried), the original loaders of the four sources that stay as they were (gsm8k,
+    commonsenseqa, truthfulqa, logi_glue), the OCR stage's DocVQA folder (R2T_DOCVQA_DIR), the rendered TAT-DQA pages (R2T_TATDQA_PAGES) and the image stage's store
+    (named by the same IMG2T_* variables the image stage runs with)."""
+    if "env" not in _V2_ENV:
+        from huggingface_hub import HfApi
+
+        def list_files(repo):
+            return img2t_data._retry(lambda: HfApi().list_repo_files(repo, repo_type="dataset"), f"listing {repo}")
+
+        mode = img2t_data.parse_mode(os.environ, HYPERPARAMS["global"]["seed"])
+        img = (os.path.join(SCRATCH_DIR, "image_to_text_data", img2t_data.data_slug(mode)), mode) if mode is not None else None
+        _V2_ENV["env"] = r2t_data.Env(
+            os.path.join(DATA_DIR, "v2"), seed=HYPERPARAMS["global"]["seed"], caps={k: HYPERPARAMS["data"].get(k) for k in r2t_data.DEFAULT_CAPS},
+            word_caps=dict(HYPERPARAMS["global"]["max_input_len_overrides"]), fetch=img2t_data.make_hub_fetch(HF_CACHE), list_files=list_files,
+            download=lambda url, dest: img2t_data.download_file(url, dest, what=os.path.basename(dest)),
+            legacy={"gsm8k": lambda: load_gsm8k(None), "commonsenseqa": lambda: load_commonsenseqa(None), "truthfulqa": lambda: load_truthfulqa(None),
+                    "logi_glue": lambda: load_logi_glue(None)},
+            docvqa_dir=os.environ.get("R2T_DOCVQA_DIR") or None, tatdqa_pages=os.environ.get("R2T_TATDQA_PAGES") or None, img=img,
+            doc_image_size=HYPERPARAMS["global"]["doc_image_size"], mix=MIX)
+    return _V2_ENV["env"]
+
+
+def ensure_v2_ready(phase=None):
+    """Builds what the phase's data needs (the text folder for trm_text and vae_text, the ocr folder for trm_ocr, the RL text sets for rl); the image phases read the
+    image stage's store, which must be built already (image_prepare_data.sh with the same IMG2T_* variables, including IMG2T_EXTRA)."""
+    phase = phase or PHASE
+    env, folder = v2_env(), PHASES[phase]["data_phase"]
+    if folder == "text":
+        r2t_data.build_folder(env, "text")
+    elif folder == "ocr":
+        r2t_data.build_folder(env, "ocr")
+    elif folder == "rl_text":                                           # v3 rl_text: no image data at all
+        r2t_data.build_folder(env, "rl_text")
+    else:
+        if env.img is None:
+            raise RuntimeError(f"phase {phase} reads the image stage's dataset: set IMG2T_SOURCES (and IMG2T_CAP, IMG2T_EXTRA, ...) exactly as the image stage ran with")
+        if not img2t_data.ext_done(*env.img):
+            raise RuntimeError(f"the image stage's dataset {env.img[0]} is not built for these options: run image_prepare_data.sh with the same IMG2T_* variables")
+        if folder == "rl":
+            r2t_data.build_folder(env, "rl_text")
+
+
 def load_rows(path):
+    if isinstance(path, str) and path.startswith("v2:"):                 # R2T_MIX=v2: "v2:<phase>:<split>"
+        _, phase, split = path.split(":")
+        return rows_to_layer(r2t_data.load_phase_rows(v2_env(), phase, split))
     from datasets import load_from_disk
-    return list(load_from_disk(path))
+    return rows_to_layer(list(load_from_disk(path)))
+
+
+def replay_rows(phase, n_own, fraction, seed):
+    """Rows of the earlier phases mixed into `phase`'s training set so what they taught is not forgotten: `fraction` of the phase's own
+    row count in total, split evenly over the phases in PHASES[phase]["replay"] (their training splits). Phases whose data is not
+    there are skipped with a warning."""
+    sources = PHASES[phase]["replay"]
+    if not sources or fraction <= 0 or n_own <= 0:
+        return []
+    per = max(1, int(round(n_own * fraction / len(sources))))
+    out = []
+    for i, p_name in enumerate(sources):
+        if MIX:                                                          # the earlier phases' rows: a missing build is an error, not a silent skip
+            rows = load_rows(f"v2:{p_name}:train")
+            out.extend(sample_rows(rows, min(per, len(rows)), seed + i))
+            continue
+        path = os.path.join(phase_data_dir(p_name), "train")
+        if not os.path.isdir(path):
+            print(f"[replay] WARNING: no training split for phase {p_name!r} at {path}; skipping its replay")
+            continue
+        rows = load_rows(path)
+        out.extend(sample_rows(rows, min(per, len(rows)), seed + i))
+    return out
+
+
+def phase_train_rows():
+    """This phase's own training rows plus their replay."""
+    own = load_rows(TRAIN_DIR)
+    extra = replay_rows(PHASE, len(own), REPLAY_FRACTION, HYPERPARAMS["global"]["seed"])
+    return own + extra, len(own), len(extra)
+
+
+def predecessor_complete(phase, state_dir=None):
+    """Whether the phase before `phase` has finished its training stage (its progress file lists 'train')."""
+    pred = PHASES[phase]["predecessor"]
+    if pred is None:
+        return True
+    path = phase_progress_path(pred) if state_dir is None else os.path.join(state_dir, f"reasoning_to_text_progress_{pred}{'_' + MIX_TAG if MIX else ''}.json")
+    if not os.path.isfile(path):
+        return False
+    with open(path) as f:
+        return "train" in json.load(f).get("completed", [])
 
 
 def ensure_dataset_ready():
+    if MIX:
+        ensure_v2_ready()
+        return
     compile_dataset()
     split_dataset()
 
@@ -1281,29 +2360,35 @@ def _qwen_generate_trajectory(model, processor, question, image, max_new_tokens)
 
 
 def generate_trajectories(device):
+    if MIX:
+        print("\n[traj_gen] R2T_MIX=v2: the worked solutions are the datasets' own; no Qwen trajectories are generated.")
+        return
     print("\n===== TRAJ_GEN: reasoning trajectories (Qwen2.5-VL-7B) =====")
     ensure_dataset_ready()
     from datasets import load_from_disk
 
     rows = list(load_from_disk(COMPILED_DIR))
-    reasoning_rows = [r for r in rows if r["source"] in REASONING_SOURCES]
-    print(f"[traj_gen] {len(reasoning_rows)} row(s) need a trajectory "
-          f"(sources: {sorted(REASONING_SOURCES)})")
+    # Rows that already carry a trajectory (NuminaMath, GSM8K: the dataset's own solution) never go to Qwen.
+    reasoning_rows = [r for r in rows if r["source"] in REASONING_SOURCES and not r.get("trajectory")]
+    print(f"[traj_gen] phase {PHASE}: {len(reasoning_rows)} row(s) need a Qwen trajectory "
+          f"(sources: {sorted(set(r['source'] for r in reasoning_rows))})")
 
     already_done = _load_completed_trajectory_ids()
+    tcfg = HYPERPARAMS["trajectory"]
     remaining = [r for r in reasoning_rows if r["row_id"] not in already_done]
+    n_remaining_total = len(remaining)
+    remaining = remaining[:tcfg["max_rows"]]
     print(f"[traj_gen] {len(already_done)} already generated (resuming); "
-          f"{len(remaining)} remaining")
+          f"{n_remaining_total} remaining, generating {len(remaining)} in this run (max_rows={tcfg['max_rows']})")
     if not remaining:
         print("[traj_gen] nothing left to generate.")
         return
 
-    tcfg = HYPERPARAMS["trajectory"]
     model, processor = _load_qwen(tcfg["qwen_model_id"])
     try:
         for i, row in enumerate(remaining):
             chain, answer = _qwen_generate_trajectory(
-                model, processor, row["input"], row["image"], tcfg["max_new_tokens"],
+                model, processor, row["input"], _as_pil(row["image"]), tcfg["max_new_tokens"],
             )
             _append_trajectory(row["row_id"], chain, answer)
             if (i + 1) % 50 == 0:
@@ -1348,19 +2433,133 @@ class FrozenTextEncoderWrapper(FrozenEncoderWrapper):
         return self.encoder.forward_tokens(*args, **kwargs)
 
 
-def build_model(device, d_model, half_precision):
+def apply_stage0_winner_env(path=None, env=None):
+    """Set the environment of stage 0's winning configuration (screen_stage0.py select writes stage0_winner.json) before the model is
+    built, so the decoder has the same parameters as the text_to_text weights this script warm-starts from (the winner uses the FFN
+    gate, scaled embedding init, a logit cap, ...). The same rule as text_to_text.apply_stage0_winner's environment half; training
+    hyperparameters of that script (learning rate, ...) do not apply here. R2T_IGNORE_STAGE0_CONFIG=1 skips it."""
+    env = os.environ if env is None else env
+    path = path or os.path.join(PROJECT_DIR, "stage0_winner.json")
+    if env.get("R2T_IGNORE_STAGE0_CONFIG", "0") == "1" or not os.path.isfile(path):
+        return None
+    with open(path) as f:
+        winner = json.load(f)
+    for k, v in winner.get("config_env", {}).items():
+        if v is not None:
+            env[k] = str(v)
+    return winner
+
+
+def _find_best_or_latest(component):
+    return find_weights(component, "best") or find_weights(component, "latest")
+
+
+def _checkpoint_has_guided_vae(path):
+    """Whether the VAE in an expert_registry checkpoint is the guided one (it has the prior adapter)."""
+    try:
+        state_dict = torch.load(path, map_location="cpu")["state_dict"]
+    except Exception:
+        return False
+    return any(".vae.prior_adapter." in k for k in state_dict)
+
+
+def _checkpoint_has_vae(path):
+    """Whether an expert_registry checkpoint holds a reasoning VAE (so one must be attached before loading it)."""
+    try:
+        state_dict = torch.load(path, map_location="cpu")["state_dict"]
+    except Exception:
+        return False
+    return any(".vae." in k for k in state_dict)
+
+
+def warm_start_model(model, device, phase, d_model):
+    """Load the starting weights of `phase`: the first phase from R2T_INIT_PREFIX (text_output, combine, router of a text_to_text run,
+    for example t2t_stage2_long_l1; none = from scratch), every later phase from its predecessor's finished checkpoint (the whole
+    expert registry, which holds the reasoning expert, its VAE once attached, and text_output, plus combine and router). A missing
+    predecessor or a missing R2T_INIT_PREFIX file stops with a clear message (R2T_COLD_START=1 allows a cold start). Loading is
+    schema-tolerant and never deletes a file (see _load_tolerant)."""
+    cfg = PHASES[phase]
+    pred = cfg["predecessor"]
+    reasoning = model.expert_registry.get_expert("reasoning")
+    text_output = model.expert_registry.get_expert("text_output")
+    if pred is None:
+        if not INIT_PREFIX:
+            print("[reasoning] no R2T_INIT_PREFIX: combine, router and text_output start from scratch")
+            return
+        for module, comp in ((text_output, "text_output"), (model.combine, "combine"), (model.router, "router")):
+            path = _find_best_or_latest(f"{INIT_PREFIX}_{comp}")
+            if path is None:
+                raise RuntimeError(f"R2T_INIT_PREFIX={INIT_PREFIX!r}: no {INIT_PREFIX}_{comp}_(best|latest)_epoch_*.pt in {WEIGHTS_DIR}")
+            _load_tolerant(module, path, device)
+            print(f"[reasoning] {comp} warm-started from {os.path.basename(path)}")
+        return
+    if INIT_PREFIX:
+        print(f"[reasoning] R2T_INIT_PREFIX only applies to the first phase; phase {phase} continues from phase {pred}")
+    pp = phase_prefix(pred)
+    registry_path = _find_best_or_latest(f"{pp}_expert_registry")
+    if registry_path is None:
+        if COLD_START:
+            print(f"[reasoning] WARNING: no {pp}_expert_registry checkpoint; R2T_COLD_START=1, starting from scratch")
+            return
+        raise RuntimeError(f"phase {phase} continues from {pp}_* in {WEIGHTS_DIR}, but no {pp}_expert_registry checkpoint exists: "
+                           f"run R2T_PHASE={pred} first (R2T_COLD_START=1 starts from scratch anyway)")
+    if pred in ("trm_text", "trmvae_text"):          # v3: the phases after the arms continue from the architecture the matched evaluation chose
+        stage_gates.require("reasoning_text", [registry_path], how_to_run="sbatch eval_reasoning_text.sh (the matched evaluation of the two arms; its record names the chosen architecture)")
+    if _checkpoint_has_vae(registry_path):
+        reasoning.set_vae(ReasoningVAEForStage(d_model, guided=_checkpoint_has_guided_vae(registry_path)).to(device))
+    _load_tolerant(model.expert_registry, registry_path, device)
+    print(f"[reasoning] expert registry warm-started from {os.path.basename(registry_path)}")
+    for module, comp in ((model.combine, "combine"), (model.router, "router")):
+        path = _find_best_or_latest(f"{pp}_{comp}")
+        if path:
+            _load_tolerant(module, path, device)
+            print(f"[reasoning] {comp} warm-started from {os.path.basename(path)}")
+    if ALIGNED_PREFIX and cfg.get("needs_aligned"):
+        _load_aligned(model, device)
+
+
+def _load_aligned(model, device):
+    """ocr_reason's composite warm start (CHANGELOG_reasoning_to_text.md Round 10): the OCR stage ran from the chosen text architecture's weights but its registry holds no reasoning expert, so
+    after the predecessor is loaded (reasoning expert, VAE, everything) the aligned run's combine, router and registry (text_output, eos; its keys overwrite those of the predecessor, the
+    reasoning keys it lacks stay) are loaded over it. The stage's own gate ('ocr_stage': it reads pages) must have passed for exactly these three files."""
+    files = {c: _find_best_or_latest(f"{ALIGNED_PREFIX}_{c}") for c in ("combine", "router", "expert_registry")}
+    missing = [c for c, f in files.items() if f is None]
+    if missing:
+        raise RuntimeError(f"R2T_ALIGNED_PREFIX={ALIGNED_PREFIX!r}: no {ALIGNED_PREFIX}_{missing[0]}_(best|latest)_epoch_*.pt in {WEIGHTS_DIR}")
+    stage_gates.require("ocr_stage", list(files.values()),
+                        how_to_run=f"sbatch eval_ocr_docvqa.sh --stage-prefix {ALIGNED_PREFIX}  (needs OCR2T_STAGE_PREFIX={ALIGNED_PREFIX} in the environment)")
+    for module, comp in ((model.combine, "combine"), (model.router, "router"), (model.expert_registry, "expert_registry")):
+        _load_tolerant(module, files[comp], device)
+        print(f"[reasoning] {comp} of the aligned OCR run {ALIGNED_PREFIX} loaded from {os.path.basename(files[comp])} (the reasoning expert keeps the predecessor's weights)")
+
+
+def _frozen(encoder, half_precision, device, wrapper=None):
+    encoder.eval()
+    for p in encoder.parameters():
+        p.requires_grad_(False)
+    return (wrapper or FrozenEncoderWrapper)(encoder, half_precision).to(device)
+
+
+def build_model(device, d_model, half_precision, phase=None):
+    phase = phase or PHASE
+    apply_stage0_winner_env()
     from models.OverallModel import MultimodalModel
     from models.Encoders.TextEncoder import createTextEnc
     from models.Encoders.VisionEncoder import createVisionEncoder
 
-    # text_only=False -- unlike every other *_to_text.py script, this one
-    # needs the reasoning expert (and, harmlessly, gets local_mem/
-    # internet_search too -- both are lightweight nn.Module skeletons with
-    # no eager external-model loading in their constructors, verified by
-    # reading LocalMem.py/InternetSearch.py directly before relying on this;
-    # their "Qwen 1.5B" mentions are docstring-only future-work notes, not
-    # instantiated code).
-    model = MultimodalModel(dim=d_model, text_only=False).to(device)
+    # text_only=False: unlike the other *_to_text.py scripts this one needs the reasoning expert.
+    # R2T_SELECTOR=fixed: the same MultimodalModel with only the router swapped for Logic.FixedSequenceRouter (the educational agent;
+    # CHANGELOG_Logic.md Round 2). Its registry then holds eos, text_output and reasoning (local_mem and internet_search are dropped, as
+    # they are not used), exactly the registry OverallModel.createEducationalAgent builds, so checkpoints written here load into the agent.
+    model = MultimodalModel(dim=d_model, text_only=False,
+                            router_type="fixed_sequence" if SELECTOR == "fixed" else "learned").to(device)
+    if SELECTOR == "fixed":
+        for name, attr in (("local_mem", "local_mem_expert"), ("internet_search", "internet_search_expert")):
+            model.remove_expert(name)
+            if hasattr(model, attr):
+                delattr(model, attr)
+    mods = phase_modalities(phase)
+    allow_random = os.environ.get("R2T_ALLOW_RANDOM_ENCODER", "0") == "1"
 
     # ---- Frozen text encoder (enc_pre.py's text_train stage) --------------- #
     raw_text = createTextEnc(dim=d_model).to(device)
@@ -1369,106 +2568,94 @@ def build_model(device, d_model, half_precision):
         raw_text.load_weights(best_text, map_location=device)
         print(f"[reasoning] frozen text encoder loaded from {os.path.basename(best_text)}")
     else:
-        print("[reasoning] WARNING: no trained text encoder found via optimal grep in "
+        print("[reasoning] WARNING: no trained text encoder found in "
               f"{WEIGHTS_DIR}; using a randomly initialised (untrained) text encoder")
-    raw_text.eval()
-    for p in raw_text.parameters():
-        p.requires_grad_(False)
-    frozen_text = FrozenTextEncoderWrapper(raw_text, half_precision).to(device)
+    frozen_text = _frozen(raw_text, half_precision, device, FrozenTextEncoderWrapper)
     model.encoder_registry.remove_encoder("text")
     model.encoder_registry.add_encoder("text", frozen_text)
 
-    # ---- Frozen vision encoder (enc_pre.py's image_train stage) ------------ #
-    # text_only=False already auto-created a *trainable* vision encoder
-    # (OverallModel.py); swap it for the frozen pretrained one, same
-    # remove-then-add pattern as the text encoder above.
-    raw_vision = createVisionEncoder(dim=d_model).to(device)
-    best_vision = find_weights("image_encoder", "best") or find_weights("image_encoder", "latest")
-    if best_vision:
-        raw_vision.load_weights(best_vision, map_location=device)
-        print(f"[reasoning] frozen vision encoder loaded from {os.path.basename(best_vision)}")
+    # ---- Frozen vision encoder (enc_pre.py's image_train stage), image phases only ---- #
+    if "vision" in mods:
+        raw_vision = createVisionEncoder(dim=d_model).to(device)
+        best_vision = find_weights("image_encoder", "best") or find_weights("image_encoder", "latest")
+        if best_vision:
+            raw_vision.load_weights(best_vision, map_location=device)
+            print(f"[reasoning] frozen vision encoder loaded from {os.path.basename(best_vision)}")
+        elif allow_random:
+            print("[reasoning] WARNING: no trained vision encoder; R2T_ALLOW_RANDOM_ENCODER=1, using an untrained one")
+        else:
+            raise RuntimeError(f"phase {phase} needs the frozen vision encoder (image_encoder_(best|latest)_epoch_*.pt from enc_pre.py's "
+                               f"image_train stage) in {WEIGHTS_DIR}; none found. A random vision encoder would make the phase "
+                               f"meaningless (R2T_ALLOW_RANDOM_ENCODER=1 overrides, for smoke tests only).")
+        model.encoder_registry.remove_encoder("vision")
+        model.encoder_registry.add_encoder("vision", _frozen(raw_vision, half_precision, device))
     else:
-        print("[reasoning] WARNING: no trained vision encoder found via optimal grep in "
-              f"{WEIGHTS_DIR}; using a randomly initialised (untrained) vision encoder")
-    raw_vision.eval()
-    for p in raw_vision.parameters():
-        p.requires_grad_(False)
-    frozen_vision = FrozenEncoderWrapper(raw_vision, half_precision).to(device)
-    model.encoder_registry.remove_encoder("vision")
-    model.encoder_registry.add_encoder("vision", frozen_vision)
+        for p in model.encoder_registry.get_encoder("vision").parameters():
+            p.requires_grad_(False)      # not used in this phase
 
-    # ---- Warm-start text_output/combine/router from this script's own ------ #
-    # ---- furthest-completed stage (or *_to_text.py, for text_output) ------- #
-    # Priority order for each: the furthest-along stage's own saved
-    # artifact first (reasoning_rl > reasoning_vae > reasoning_trm, each
-    # stage's save only exists once that stage has actually run).
-    # text_output additionally falls back to the original
-    # text_to_text.py/image_to_text.py/ocr_to_text.py artifact when none of
-    # this script's own stages have saved one yet; combine/router have no
-    # such fallback (see save_checkpoint's docstring: no other script in
-    # this project ever gave them a standalone artifact, this one is the
-    # first). reasoning_expert is never warm-started here -- it's brand new
-    # everywhere in this repo for the TRM stage's fresh start, and the VAE/
-    # RL stages each warm-start it explicitly themselves (see train() /
-    # reasoning_rl()) since which checkpoint is correct depends on whether
-    # a VAE needs attaching first.
-    def _warm_start(module, component_names, label):
-        # Same corrupt-file tolerance as _load_weights_with_fallback (a
-        # truncated write from a flaky GPFS save shouldn't crash every
-        # subsequent run that warm-starts from it) -- "best" then "latest"
-        # per candidate name, falling through to the next name in priority
-        # order only once both tags for this one are exhausted.
-        for name in component_names:
-            for tag in ("best", "latest"):
-                path = find_weights(name, tag)
-                if not path:
-                    continue
-                try:
-                    module.load_weights(path, map_location=device)
-                    print(f"[reasoning] warm-started {label} from {os.path.basename(path)}")
-                    return
-                except Exception as e:
-                    print(f"[reasoning] {os.path.basename(path)} is unreadable ({e}); "
-                          f"deleting it and trying an older checkpoint")
-                    try:
-                        os.remove(path)
-                    except OSError:
-                        pass
-        print(f"[reasoning] no {label} checkpoint found to warm-start from; "
-              "using a fresh (randomly initialised) one")
+    # ---- Frozen OCR encoder (enc_pre.py's ocr_train stage), phases with OCR rows or OCR replay ---- #
+    if "ocr" in mods:
+        from models.Encoders.OCREncoder import createOCREncoder
+        raw_ocr = createOCREncoder(dim=d_model).to(device)
+        best_ocr = find_weights(OCR_ENCODER_COMPONENT, "best") or find_weights(OCR_ENCODER_COMPONENT, "latest")
+        if best_ocr:
+            stage_gates.require("ocr_encoder", [best_ocr], how_to_run="sbatch ocr_read_pretrain.sh (its last step is the gate)")
+            raw_ocr.load_weights(best_ocr, map_location=device)
+            print(f"[reasoning] frozen OCR encoder loaded from {os.path.basename(best_ocr)}")
+        elif allow_random:
+            print("[reasoning] WARNING: no trained OCR encoder; R2T_ALLOW_RANDOM_ENCODER=1, using an untrained one")
+        else:
+            raise RuntimeError(f"phase {phase} needs the frozen OCR encoder ({OCR_ENCODER_COMPONENT}_(best|latest)_epoch_*.pt from ocr_read_pretrain.py) in {WEIGHTS_DIR}; none found "
+                               f"(R2T_ALLOW_RANDOM_ENCODER=1 overrides, smoke tests only).")
+        model.encoder_registry.add_encoder("ocr", _frozen(raw_ocr, half_precision, device))
 
-    text_output = model.expert_registry.get_expert("text_output")
-    _warm_start(text_output, [
-        "reasoning_rl_text_output", "reasoning_vae_text_output", "reasoning_trm_text_output",
-        "t2t_text_output", "img2t_text_output", "ocr2t_text_output",
-    ], "text_output")
-    _warm_start(model.combine, [
-        "reasoning_rl_combine", "reasoning_vae_combine", "reasoning_trm_combine",
-    ], "combine")
-    _warm_start(model.router, [
-        "reasoning_rl_router", "reasoning_vae_router", "reasoning_trm_router",
-    ], "router")
+    warm_start_model(model, device, phase, d_model)
 
-    model.expert_registry.set_pipeline(
-        text_encoder=frozen_text, combiner=model.combine, router=model.router,
-    )
+    model.expert_registry.set_pipeline(text_encoder=frozen_text, combiner=model.combine, router=model.router)
     model = model.to(device)
+    apply_recursion(model.expert_registry.get_expert("reasoning"), PHASES[phase].get("recursion") == "v2", PHASES[phase].get("context") == "tokens", PHASES[phase].get("depth"))
+    # only the depth-trained phases (trm2_text, trm3_text, trm3p_text); every other phase keeps the ACT loop
+    model = model.to(device)          # again: whatever the settings above added (the context path) must be where the rest of the model is
     return model
 
 
 # --------------------------------------------------------------------------- #
 # Core forward helpers
 # --------------------------------------------------------------------------- #
+# T2T_DECODER_TOKEN_MEMORY=1 (read by the decoder factory as well): the state carries the encoder's token-level output as
+# `state.token_memory`, as in text_to_text.encode_to_state. Off by default.
+TOKEN_MEMORY = os.environ.get("T2T_DECODER_TOKEN_MEMORY", "0") == "1"
+
+
 def encode_to_state(model, question, image_tensor=None):
-    """Unlike the other *_to_text.py scripts' encode_to_state, this one
-    also returns route_vec (needed for the selection loss) and supports an
-    optional image (most sources here are text-only; only geoqa carries an
-    image -- see REASONING_SOURCES/load_geoqa)."""
-    encodings = model.encode(image_tensor, "vision") if image_tensor is not None else []
+    """Unlike the other *_to_text.py scripts' encode_to_state, this one also returns route_vec (needed for the selection loss) and
+    supports an optional image. The image tensor carries `.modality` ("ocr" for document pages, "vision" otherwise, see
+    _row_image_tensor) and goes through that encoder."""
+    modality = getattr(image_tensor, "modality", "vision")
+    encodings = model.encode(image_tensor, modality) if image_tensor is not None else []
     encodings = model.encode(question, "text", encodings)
-    combined, _, _ = model.combine(encodings)
+    experts = getattr(getattr(model, "expert_registry", None), "experts", None)      # an nn.ModuleDict: `in` and indexing, no .get; a model without a registry (a stub) has no block to feed
+    reasoning = experts["reasoning"] if experts is not None and "reasoning" in experts else None
+    want_context = bool(reasoning is not None and getattr(reasoning, "context_enabled", False))
+    if TOKEN_MEMORY or want_context:
+        combined, _, _, memory = model.combine(encodings, return_memory=True)
+    else:
+        combined, _, _ = model.combine(encodings)
     route_vec, routed_state = model.router(combined)
+    if TOKEN_MEMORY:
+        routed_state.token_memory = memory
+    if want_context:
+        routed_state.context_tokens = memory          # for the reasoning block only: _apply_reasoning does not hand it on, so the decoder never sees it
     return route_vec, routed_state
+
+
+def _apply_reasoning(reasoning_expert, state):
+    """Run the reasoning expert on `state` and keep the token memory (if any) on the refined state."""
+    memory = getattr(state, "token_memory", None)
+    _, new_state = reasoning_expert(state)
+    if memory is not None:
+        new_state.token_memory = memory
+    return new_state
 
 
 def koleo_loss(embeddings, chunk_size=16, eps=1e-8):
@@ -1515,6 +2702,27 @@ def teacher_forced_forward(expert, state, tgt_in):
     weighted_h, ponder_cost = expert._recursive_decode(emb, state, None, tgt_mask)
     logits = expert.output_proj(weighted_h)
     return logits, ponder_cost
+
+
+def deep_supervision_loss(text_expert, step_states, final_state, target_text, codec, device, label_smoothing=0.0):
+    """Deep supervision of the recursion (Round 12; TRM's own training does the same): the decoder's answer cross-entropy when it reads the state after step k, for every step
+    before the last (the last is supervised by the task loss itself), weighted by k so that later steps count more. It makes every recursive step produce a state the decoder can
+    read, which is what lets the depth at inference differ from the depth in training. `step_states` is the list the module keeps when `keep_step_states` is set; None when there
+    are fewer than two steps or nothing was kept."""
+    if not step_states or len(step_states) < 2:
+        return None
+    tgt = codec.encode_target(target_text, device)
+    tgt_in, tgt_out = tgt[:, :-1], tgt[:, 1:]
+    memory = getattr(final_state, "token_memory", None)
+    total, norm = 0.0, 0.0
+    for k, h in enumerate(step_states[:-1], 1):
+        if memory is not None:
+            h.token_memory = memory
+        logits, _ = teacher_forced_forward(text_expert, h, tgt_in)
+        ce = F.cross_entropy(logits.reshape(-1, logits.size(-1)), tgt_out.reshape(-1), ignore_index=PAD_ID, label_smoothing=label_smoothing)
+        total = total + k * ce
+        norm += k
+    return total / norm
 
 
 def selection_loss(model, route_vec, needs_reasoning):
@@ -1570,6 +2778,23 @@ def trajectory_imitation_loss(model, reasoning_state, trajectory_text, traj_answ
     return (1.0 - sim).mean()
 
 
+def trajectory_decoder_loss(expert, state, trajectory_text, traj_answer, gold_target, codec, device, coefs, max_target_len):
+    """Teacher-forced cross-entropy of the text decoder writing the worked solution from the reasoning-refined state (Round 5,
+    reward.trajectory_decoder_coef). The same ROUGE gate as the imitation term decides whether the trajectory is trusted (a Qwen chain whose own
+    answer is wrong is not taught). A trajectory that does not fit in `max_target_len` tokens (BOS and EOS included) is skipped, never cut: a cut
+    target would teach the decoder to stop mid-solution. Returns None when the term does not apply to this row."""
+    if not trajectory_text:
+        return None
+    if rouge_l_f1(traj_answer or "", gold_target) < coefs["trajectory_quality_threshold"]:
+        return None
+    ids = codec.sp.encode_as_ids(trajectory_text)
+    if not ids or len(ids) + 2 > max_target_len:
+        return None
+    tgt = torch.tensor([[BOS_ID] + ids + [EOS_ID]], dtype=torch.long, device=device)
+    logits, _ = teacher_forced_forward(expert, state, tgt[:, :-1])
+    return F.cross_entropy(logits.reshape(-1, logits.size(-1)), tgt[:, 1:].reshape(-1), ignore_index=PAD_ID)
+
+
 def compute_task_loss(model, expert_registry, state, route_vec, target_text, codec, device,
                       coefs, label_smoothing, needs_reasoning, trajectory_text=None,
                       traj_answer=None, max_trajectory_len=256):
@@ -1617,7 +2842,7 @@ def compute_task_loss(model, expert_registry, state, route_vec, target_text, cod
         + coefs["brier_coef"] * brier
         + coefs["blank_answer_penalty_coef"] * blank_penalty
         + coefs["repetition_penalty_coef"] * repetition_penalty
-        + coefs["selection_coef"] * selection_loss(model, route_vec, needs_reasoning)
+        + (0.0 if SELECTOR == "fixed" else coefs["selection_coef"] * selection_loss(model, route_vec, needs_reasoning))
     )
 
     if needs_reasoning:
@@ -1694,7 +2919,7 @@ def corrupt_answer(text, rng):
 def _reasoned_state(model, question, image_tensor, needs_reasoning):
     route_vec, state = encode_to_state(model, question, image_tensor)
     if needs_reasoning:
-        _, state = model.expert_registry.get_expert("reasoning")(state)
+        state = _apply_reasoning(model.expert_registry.get_expert("reasoning"), state)
     return route_vec, state
 
 
@@ -1733,17 +2958,41 @@ def validate(model, codec, device, val_rows, coefs, sample_size, image_size):
     rows = sample_rows(val_rows, min(sample_size, len(val_rows)), seed=0)
     total_ce, n = 0.0, 0
     for r in rows:
-        needs_reasoning = r["source"] in REASONING_SOURCES
-        image_tensor = (_load_image_tensor(r["image"], image_size).to(device)
-                        if r.get("image") is not None else None)
+        needs_reasoning = row_needs_reasoning(r)
+        image_tensor = _row_image_tensor(r, image_size, device)
         route_vec, state = _reasoned_state(model, r["input"], image_tensor, needs_reasoning)
         _, ce = compute_task_loss(model, model.expert_registry, state, route_vec, r["target"],
-                                  codec, device, coefs, label_smoothing=0.0,
-                                  needs_reasoning=needs_reasoning)
+                                  codec.for_row(r) if hasattr(codec, "for_row") else codec, device, coefs,
+                                  label_smoothing=0.0, needs_reasoning=needs_reasoning)
         total_ce += ce
         n += 1
     model.train()
     return total_ce / max(1, n)
+
+
+@torch.no_grad()
+def validate_trajectories(model, codec, device, val_rows, coefs, sample_size, image_size):
+    """(mean teacher-forced cross-entropy of the decoder writing the worked solutions of up to `sample_size` validation rows, rows measured), or
+    (None, 0) when no validation row has a usable trajectory. Reported only when reward.trajectory_decoder_coef > 0; it does not drive the
+    checkpoint choice (val_loss still means the answer cross-entropy it always meant)."""
+    model.eval()
+    expert = model.expert_registry.get_expert("text_output")
+    cap = HYPERPARAMS["global"]["max_trajectory_target_len"]
+    total, n = 0.0, 0
+    for r in val_rows:
+        if n >= sample_size:
+            break
+        if not (row_needs_reasoning(r) or is_control()) or not r.get("trajectory"):
+            continue
+        text, answer = row_trajectory(r)
+        image_tensor = _row_image_tensor(r, image_size, device)
+        _, state = _reasoned_state(model, r["input"], image_tensor, row_needs_reasoning(r))
+        ce = trajectory_decoder_loss(expert, state, text, answer, r["target"], codec, device, coefs, cap)
+        if ce is not None:
+            total += ce.item()
+            n += 1
+    model.train()
+    return (total / n if n else None), n
 
 
 @torch.no_grad()
@@ -1759,9 +3008,8 @@ def evaluate_rewards(model, val_rows, sample_size, seed, image_size, device):
     # looking at what's being generated.
     logged_sources = set()
     for r in rows:
-        needs_reasoning = r["source"] in REASONING_SOURCES
-        image_tensor = (_load_image_tensor(r["image"], image_size).to(device)
-                        if r.get("image") is not None else None)
+        needs_reasoning = row_needs_reasoning(r)
+        image_tensor = _row_image_tensor(r, image_size, device)
         _, state = _reasoned_state(model, r["input"], image_tensor, needs_reasoning)
         # Greedy (top_k=1), not the default sampling used for training-time
         # exploration -- see text_to_text.py's evaluate_rewards for the full
@@ -1773,7 +3021,7 @@ def evaluate_rewards(model, val_rows, sample_size, seed, image_size, device):
         by_source.setdefault(r["source"], []).append(reward)
         if r["source"] not in logged_sources:
             logged_sources.add(r["source"])
-            print(f"  [reward-sample] {r['source']}: pred={pred!r} target={r['target']!r} reward={reward:.3f}")
+            print(f"  [reward-sample] {r['source']}: pred={display_text(pred)!r} target={display_text(r['target'])!r} reward={reward:.3f}")
     model.train()
     return {s: sum(v) / len(v) for s, v in by_source.items()}
 
@@ -1853,9 +3101,8 @@ def tune(device):
             optimizer.zero_grad()
             for step in range(budget):
                 row = tune_train[step % len(tune_train)]
-                needs_reasoning = row["source"] in REASONING_SOURCES
-                image_tensor = (_load_image_tensor(row["image"], image_size).to(device)
-                                if row.get("image") is not None else None)
+                needs_reasoning = row_needs_reasoning(row)
+                image_tensor = _row_image_tensor(row, image_size, device)
                 route_vec, state = _reasoned_state(model, row["input"], image_tensor, needs_reasoning)
                 loss, _ = compute_task_loss(model, model.expert_registry, state, route_vec,
                                             row["target"], codec, device, coefs,
@@ -1913,9 +3160,14 @@ def load_best_hparams():
         with open(path) as f:
             hp = json.load(f)
         hp.setdefault("lr_min_scale", HYPERPARAMS["defaults"]["lr_min_scale"])
-        return hp
-    print("[train] no tuned hyperparameters found; using defaults")
-    return HYPERPARAMS["defaults"]
+    else:
+        if MIX == r2t_data.MIX_V3 and os.environ.get("R2T_ALLOW_DEFAULT_HP") != "1":
+            raise RuntimeError(f"no tuned hyperparameters at {path}: the text arms and the control must train with the same ones, so run the tune stage of trm_text first "
+                               f"(R2T_PHASE=trm_text, stage 'tune'). R2T_ALLOW_DEFAULT_HP=1 uses the defaults for every arm (tests only).")
+        print("[train] no tuned hyperparameters found; using defaults")
+        hp = dict(HYPERPARAMS["defaults"])
+    hp.update(_HP_OVERRIDES)          # R2T_OVERRIDES 'hp.*' keys win over the tuned file and the defaults
+    return hp
 
 
 # --------------------------------------------------------------------------- #
@@ -1930,25 +3182,66 @@ def train(device, vae_enabled, rank=0, world_size=1):
 
     is_distributed = world_size > 1
     main = is_main_process(rank)
-    prefix = "reasoning_vae" if vae_enabled else "reasoning_trm"
+    prefix = STAGE_PREFIX
     if main:
-        print(f"\n===== TRAINING: reasoning_to_text ({prefix}) =====")
+        print(f"\n===== TRAINING: reasoning_to_text (phase {PHASE}, {prefix}, vae={vae_enabled}, selector={SELECTOR}"
+              + (", REASONING OFF: the decoder-only control" if is_control() else "")
+              + (f", RECURSION v2: a fixed depth drawn from {(PHASE_CFG.get('depth') or (TRM_DEPTH, TRM_EVAL_DEPTH))[0][0]}-{(PHASE_CFG.get('depth') or (TRM_DEPTH, TRM_EVAL_DEPTH))[0][1]} per row in training, "
+                 f"evaluation depth {(PHASE_CFG.get('depth') or (TRM_DEPTH, TRM_EVAL_DEPTH))[1]}, deep supervision weight {DEEP_SUP_COEF}" if PHASE_CFG.get("recursion") == "v2" else "")
+              + (", CONTEXT TOKENS: the block also reads the question's token-level features" if PHASE_CFG.get("context") == "tokens" else "") + ") =====")
+        checkpoint_space_preflight(WEIGHTS_DIR, CKPT_PREFLIGHT_GB)
     rank0_first(rank, world_size, ensure_dataset_ready)
-    train_rows = load_rows(TRAIN_DIR)
+    train_rows, n_own, n_replay = phase_train_rows()
     val_rows = load_rows(VAL_DIR)
     if main:
-        print(f"[data] train rows: {len(train_rows)} | val rows: {len(val_rows)}")
+        print(f"[data] train rows: {n_own} own + {n_replay} replay | val rows: {len(val_rows)}")
 
     hp = load_best_hparams()
+    if main:
+        import hashlib
+        _fp = hashlib.md5(json.dumps(hp, sort_keys=True, default=float).encode()).hexdigest()[:12]
+        _rows_fp = hashlib.md5("\n".join(str(r.get("input", "")) for r in train_rows[:2000]).encode("utf-8", "replace")).hexdigest()[:12]
+        print(f"[train] FINGERPRINT phase {PHASE} | hyperparameters {_fp} {json.dumps(hp, sort_keys=True, default=float)} | epochs {HYPERPARAMS['epochs']} | train rows {len(train_rows)} "
+              f"(first 2000 inputs {_rows_fp}) | val rows {len(val_rows)}", flush=True)
     gcfg = HYPERPARAMS["global"]
     coefs = HYPERPARAMS["reward"]
     d_model = gcfg["d_model"]
     image_size = gcfg["image_size"]
 
+    # The phase's character space, and a marker beside its weights so the next phase follows it (text_escape.py; Round 5).
+    layer = text_layer()
+    if main:
+        marker = text_escape.write_marker(WEIGHTS_DIR, prefix, layer)
+        print(f"[reasoning] text layer: {layer or 'off'}" + (f" (marker {os.path.basename(marker)} written beside the weights)" if marker else ""))
+
+    # R2T_TEXT_REPLAY: long-form text rows of a text_to_text dataset, a new window of them every epoch, and clean validation rows of the same kind.
+    base_train_rows, text_pools, text_total, text_caps = train_rows, None, 0, {}
+    if TEXT_REPLAY:
+        srcs = TEXT_REPLAY["sources"]
+        raw_train = t2t_replay.read_rows(T2T_DATA_DIR, TEXT_REPLAY_TAG, "train", srcs, layer, meta=TEXT_REPLAY_META, per_source_cap=TEXT_REPLAY_POOL,
+                                         seed=gcfg["seed"] + 4, prefix=TEXT_REPLAY_PREFIX)
+        raw_val = t2t_replay.read_rows(T2T_DATA_DIR, TEXT_REPLAY_TAG, "val", srcs, layer, meta=TEXT_REPLAY_META, per_source_cap=None,
+                                       seed=gcfg["seed"] + 5, prefix=TEXT_REPLAY_PREFIX)
+        raw_train, raw_val = [text_replay_row(r) for r in raw_train], [text_replay_row(r) for r in raw_val]
+        text_pools = t2t_replay.pools_for(raw_train, srcs, gcfg["seed"] + 2, prefix=TEXT_REPLAY_PREFIX)
+        text_total = max(1, round(TEXT_REPLAY["fraction"] * n_own))
+        extra_val, avail = t2t_replay.clean_val_rows(raw_train, raw_val, srcs, max(1, round(TEXT_REPLAY["fraction"] * len(val_rows))),
+                                                     gcfg["seed"] + 3, prefix=TEXT_REPLAY_PREFIX)
+        if not extra_val:
+            raise RuntimeError("R2T_TEXT_REPLAY left no validation rows of the replay sources (every question also occurs in training)")
+        val_rows = val_rows + extra_val
+        text_caps = {TEXT_REPLAY_PREFIX + k: v for k, v in t2t_replay.target_caps(TEXT_REPLAY_META, srcs).items()}
+        train_rows = base_train_rows + t2t_replay.rows_for_epoch(text_pools, text_total, 0)
+        if main:
+            shares = dict(zip(srcs, t2t_replay.split_evenly(text_total, len(srcs))))
+            print(f"[data] R2T_TEXT_REPLAY={TEXT_REPLAY['fraction']} (tag {TEXT_REPLAY_TAG}): +{text_total} text_to_text rows per epoch {shares} "
+                  f"(a new window of pools of {({k: len(v) for k, v in text_pools.items()})} each epoch), +{len(extra_val)} clean validation rows "
+                  f"(available after the filter {avail}); target caps {text_caps}; train rows per epoch {len(train_rows)} | val rows {len(val_rows)}")
+
     model = build_model(device, d_model, gcfg["half_precision_encoder"])
     reasoning_expert = model.expert_registry.get_expert("reasoning")
     text_output = model.expert_registry.get_expert("text_output")
-    codec = SpmCodec(max_len=gcfg["max_target_len"])
+    codec = RowCodec(gcfg["max_target_len"], caps=text_caps)
 
     start_epoch, start_row, global_step = 0, 0, 0
     best_val = float("inf")
@@ -1961,41 +3254,28 @@ def train(device, vae_enabled, rank=0, world_size=1):
     # Read-only peek (see _peek_extra) -- just enough to decide whether this
     # stage already has progress to resume, *before* touching the model, so
     # the VAE-attach-before-load ordering constraint below can be honored.
-    _, pending_state = _peek_extra(f"{prefix}_expert_registry", device)
-
-    if vae_enabled and not pending_state:
-        # First time entering the VAE stage: warm-start combine/router/
-        # expert_registry (which recursively includes the TRM's own
-        # trained params, since ExpertRegistry.experts is an nn.ModuleDict)
-        # from the *finished* TRM stage's own per-component files, not just
-        # reasoning_expert's standalone weights -- "bolts onto original
-        # structure" means continuing the same trained instance, not just
-        # the reasoning core in isolation. This is a fresh-stage cold start,
-        # not a resume, so TRM's optimizer state is correctly never loaded
-        # here (only params) -- _load_weights_with_fallback's returned
-        # ``extra`` (if any) is simply discarded.
-        trm_er_path, _ = _load_weights_with_fallback(
-            model.expert_registry, "reasoning_trm_expert_registry", device)
-        if trm_er_path:
-            for module, name in ((model.combine, "reasoning_trm_combine"),
-                                 (model.router, "reasoning_trm_router")):
-                _load_weights_with_fallback(module, name, device)
-            if main:
-                print(f"[resume] VAE stage warm-started from TRM stage checkpoint "
-                      f"{os.path.basename(trm_er_path)}")
-        elif main:
-            print("[reasoning] WARNING: no finished reasoning_trm checkpoint found to "
-                  "warm-start the VAE stage from -- starting the VAE stage from a "
-                  "fresh (untrained) reasoning core instead.")
-        reasoning_expert.set_vae(ReasoningVAEForStage(d_model).to(device))
-
-    elif vae_enabled and pending_state:
-        # Resuming a VAE stage that's already in progress -- the VAE must
-        # already be attached (it was set on the previous save), so
-        # reattach it before loading state into it.
-        reasoning_expert.set_vae(ReasoningVAEForStage(d_model).to(device))
+    # build_model() already warm-started everything from the predecessor phase (and attached the VAE if that phase had one). A VAE
+    # phase entered from a TRM-only phase gets its fresh VAE here; a resume of this very phase then loads its own checkpoint,
+    # which includes the VAE parameters, over it.
+    if vae_enabled and reasoning_expert.vae is None:
+        reasoning_expert.set_vae(ReasoningVAEForStage(d_model, guided=(PHASE_CFG["vae"] == "guided")).to(device))
 
     optimizer = _build_optimizer(model, reasoning_expert, hp, vae_enabled)
+    recursion_v2 = PHASE_CFG.get("recursion") == "v2"
+    deep_sup = bool(recursion_v2 and DEEP_SUP_COEF > 0)
+    reasoning_expert.keep_step_states = deep_sup                          # the module keeps the state after every step only when the loop will supervise them
+    if main and recursion_v2:
+        ds_note = (f"weight {DEEP_SUP_COEF} on the answer cross-entropy after every step before the last (not on replay rows)" if deep_sup else "off")
+        (lo_, hi_), ev_ = PHASE_CFG.get("depth") or (TRM_DEPTH, TRM_EVAL_DEPTH)
+        ctx_note = ("; the block ALSO reads the question's token-level features (the combine encoder's pre-pooling output) as context at every step, the decoder never does"
+                    if PHASE_CFG.get("context") == "tokens" else "")
+        print(f"[reasoning] recursion v2 (CHANGELOG_reasoning_to_text.md Rounds 12 and 15): the TRM block runs a fixed number of steps, drawn uniformly from {lo_}..{hi_} for every "
+              f"training row, {ev_} in validation; no halting (the ACT head is not in the path); deep supervision {ds_note}{ctx_note}. Rows, start weights, hyper-parameters and the "
+              f"other loss terms are arm A's.", flush=True)
+    guided_vae = bool(vae_enabled and getattr(reasoning_expert.vae, "guided", False))
+    if main and guided_vae:
+        print(f"[reasoning] guided VAE (ReGuLaR-style, CHANGELOG_reasoning_to_text.md Round 10): the prior of step k is N(g(f_k), I), f_k = frozen text-encoder feature of the k-th segment of the "
+              f"worked solution; the KL weight is reward.kl_coef = {HYPERPARAMS['reward']['kl_coef']}; rows without a worked solution and validation use no guide", flush=True)
 
     epochs = HYPERPARAMS["epochs"]
     batch_size = hp["batch_size"]
@@ -2045,14 +3325,39 @@ def train(device, vae_enabled, rank=0, world_size=1):
         broadcast_parameters(model.parameters(), src=0)
     barrier(is_distributed)
 
-    ckpt_every = gcfg["checkpoint_every_batches"]
-    eval_every = gcfg["eval_every_batches"]
+    # R2T_CKPT_EVERY / R2T_EVAL_EVERY (optimizer steps; unset = the values in HYPERPARAMS, a checkpoint every step and an evaluation every 300): a checkpoint is more
+    # than a gigabyte written by rank 0 while the other ranks wait, and an evaluation is hundreds of rows on rank 0 alone, so at the size of the v2 mixes a longer
+    # interval is the first knob for speed (a resume loses at most one interval).
+    ckpt_every = _parse_nonneg_number("R2T_CKPT_EVERY", os.environ.get("R2T_CKPT_EVERY"), integer=True) or gcfg["checkpoint_every_batches"]
+    eval_every = _parse_nonneg_number("R2T_EVAL_EVERY", os.environ.get("R2T_EVAL_EVERY"), integer=True) or gcfg["eval_every_batches"]
+    if main:
+        print(f"[reasoning] mix {MIX or 'v1 (the original mixes)'} | image input: " + (f"full size (longest side at most {FULL_RES_MAX_SIDE} px)" if FULL_RES
+                                                                                     else f"{image_size} x {image_size} squash")
+              + f" | checkpoint every {ckpt_every} step(s), evaluation every {eval_every} step(s)")
     self_correct_p = coefs["self_correct_prob"]
     val_sample = min(len(val_rows), 500)
     max_traj_len = gcfg["max_trajectory_len"]
 
+    traj_dec_coef, traj_dec_prob = coefs["trajectory_decoder_coef"], coefs["trajectory_decoder_prob"]
+    traj_dec_cap = gcfg["max_trajectory_target_len"]
+    if main and traj_dec_coef > 0:
+        print(f"[reasoning] the decoder also writes the worked solutions: coefficient {traj_dec_coef}, on {traj_dec_prob:.0%} of the eligible rows, "
+              f"trajectories of up to {traj_dec_cap} tokens (longer ones are skipped, never cut)")
+    if main and HYPERPARAMS["decoder_lr_scale"] != 1.0:
+        print(f"[reasoning] decoder learning rate x{HYPERPARAMS['decoder_lr_scale']}: {hp['learning_rate'] * HYPERPARAMS['decoder_lr_scale']:.3g} "
+              f"(rest {hp['learning_rate']:.3g}; the reasoning core of a VAE phase keeps its own x{HYPERPARAMS['vae_lr_scale']})")
+
+    def trajectory_val_note():
+        """' traj_ce=3.41 (n=96)' when the decoder is trained to write worked solutions (else ''): the cross-entropy of that writing on validation rows."""
+        if traj_dec_coef <= 0:
+            return ""
+        ce_traj, n_traj = validate_trajectories(model, codec, device, val_rows, coefs, 100, image_size)
+        return f" traj_ce={ce_traj:.4f} (n={n_traj})" if ce_traj is not None else " traj_ce=n/a (no validation row has a usable trajectory)"
+
     model.train()
     for epoch in range(start_epoch, epochs):
+        if text_pools:
+            train_rows = base_train_rows + t2t_replay.rows_for_epoch(text_pools, text_total, epoch)
         order = list(range(len(train_rows)))
         random.Random(gcfg["seed"] + epoch).shuffle(order)
         order = order[:usable_rows]
@@ -2064,30 +3369,50 @@ def train(device, vae_enabled, rank=0, world_size=1):
         skip_to = start_row if epoch == start_epoch else 0
         accum, batch_idx = 0, skip_to // batch_size
         optimizer.zero_grad()
+        epoch_started = time.time()
 
         for i in range(skip_to, len(order)):
             row = train_rows[order[i]]
-            needs_reasoning = row["source"] in REASONING_SOURCES
-            image_tensor = (_load_image_tensor(row["image"], image_size).to(device)
-                            if row.get("image") is not None else None)
+            is_text_replay = bool(row.get("text_replay"))
+            needs_reasoning = row_needs_reasoning(row)
+            image_tensor = _row_image_tensor(row, image_size, device)
 
             route_vec, state = encode_to_state(model, row["input"], image_tensor)
             if needs_reasoning:
-                _, state = reasoning_expert(state)
+                if guided_vae and not is_text_replay and row.get("trajectory"):
+                    reasoning_expert.set_guide(segment_features(model, row_trajectory(row)[0], reasoning_expert.max_steps))
+                state = _apply_reasoning(reasoning_expert, state)
+                reasoning_expert.set_guide(None)
 
             supervised_loss, ce = compute_task_loss(model, model.expert_registry, state, route_vec,
-                                                    row["target"], codec, device, coefs,
+                                                    row["target"], codec.for_row(row), device, coefs,
                                                     hp["label_smoothing"], needs_reasoning)
 
-            if needs_reasoning and row.get("trajectory"):
+            # recursion v2: the decoder must also read the state after every step before the last (the last one is what compute_task_loss just supervised)
+            if deep_sup and needs_reasoning and not is_text_replay:
+                ds_loss = deep_supervision_loss(text_output, reasoning_expert.last_step_states, state, row["target"], codec.for_row(row), device, hp["label_smoothing"])
+                if ds_loss is not None:
+                    supervised_loss = supervised_loss + DEEP_SUP_COEF * ds_loss
+
+            # the control (dec_text) keeps the decoder's worked-solution term, which teaches the DECODER, and drops the imitation of the trajectory, which is the reasoning module's own loss
+            traj_text, traj_answer = row_trajectory(row) if ((needs_reasoning or is_control()) and row.get("trajectory")) else ("", "")
+            if traj_text and needs_reasoning:
                 traj_loss = trajectory_imitation_loss(
-                    model, state, row["trajectory"], row.get("traj_answer", ""),
+                    model, state, traj_text, traj_answer,
                     row["target"], coefs, max_traj_len,
                 )
                 if traj_loss is not None:
                     supervised_loss = supervised_loss + coefs["trajectory_coef"] * traj_loss
 
-            if rng.random() < self_correct_p:
+            # Round 5: the decoder writes the worked solution from the refined state. Outside the supervised/RL schedule (added to the loss below),
+            # so that the long-form writing does not fade as the schedule moves from supervised to RL.
+            traj_dec_loss = None
+            if traj_dec_coef > 0 and traj_text and rng.random() < traj_dec_prob:
+                traj_dec_loss = trajectory_decoder_loss(text_output, state, traj_text, traj_answer, row["target"], codec, device, coefs, traj_dec_cap)
+
+            # A replayed text row is there to keep the decoder's long-form writing: it skips the self-correction step and the sampled-generation (RL)
+            # term, whose 32-token generations and exact-match rewards are meaningless against a long target, and is not faded by the schedule.
+            if not is_text_replay and rng.random() < self_correct_p:
                 supervised_loss = supervised_loss + coefs["self_correct_coef"] * self_correct_step(
                     model, codec, device, row["input"], image_tensor,
                     row["target"], needs_reasoning, coefs, rng,
@@ -2099,12 +3424,17 @@ def train(device, vae_enabled, rank=0, world_size=1):
             # and rl_baseline are plain floats, so none of this touches the
             # autograd graph; only logprob does.
             sup_w, rl_w = _schedule_weights(global_step, total_steps, coefs)
-            reward, logprob = reasoning_rl_term(text_output, state, row)
-            pg_loss = -(reward - rl_baseline) * logprob
-            momentum = coefs["rl_baseline_momentum"]
-            rl_baseline = momentum * rl_baseline + (1 - momentum) * reward
+            if is_text_replay:
+                loss = supervised_loss
+            else:
+                reward, logprob = reasoning_rl_term(text_output, state, row)
+                pg_loss = -(reward - rl_baseline) * logprob
+                momentum = coefs["rl_baseline_momentum"]
+                rl_baseline = momentum * rl_baseline + (1 - momentum) * reward
 
-            loss = sup_w * supervised_loss + rl_w * pg_loss
+                loss = sup_w * supervised_loss + rl_w * pg_loss
+            if traj_dec_loss is not None:
+                loss = loss + traj_dec_coef * traj_dec_loss
 
             (loss / batch_size).backward()
             accum += 1
@@ -2128,8 +3458,7 @@ def train(device, vae_enabled, rank=0, world_size=1):
                 koleo_rows = [train_rows[order[j]] for j in range(i - batch_size + 1, i + 1)]
                 koleo_states = []
                 for r in koleo_rows:
-                    r_image = (_load_image_tensor(r["image"], image_size).to(device)
-                              if r.get("image") is not None else None)
+                    r_image = _row_image_tensor(r, image_size, device)
                     _, r_state = encode_to_state(model, r["input"], r_image)
                     koleo_states.append(r_state.mean(dim=1).squeeze(0))
                 koleo_states = torch.stack(koleo_states, dim=0)
@@ -2159,7 +3488,7 @@ def train(device, vae_enabled, rank=0, world_size=1):
                                                device=device)
                     print(f"  [val] step {global_step}: val_loss={val:.4f} "
                           f"(best={best_val:.4f}) rewards="
-                          f"{ {k: round(v, 3) for k, v in rewards.items()} }")
+                          f"{ {k: round(v, 3) for k, v in rewards.items()} }" + trajectory_val_note())
                     wandb_log({"val/loss": val,
                               **{f"val/reward_{k}": v for k, v in rewards.items()}})
                     save_checkpoint(prefix, model, optimizer, epoch, i + 1, global_step,
@@ -2172,11 +3501,14 @@ def train(device, vae_enabled, rank=0, world_size=1):
         start_row = 0
         if not main:
             continue
+        spent, done_rows = max(1e-9, time.time() - epoch_started), len(order) - skip_to
+        print(f"[epoch {epoch}] trained {done_rows} rows per rank in {spent / 60:.1f} min ({done_rows / spent:.1f} rows/s per rank, {world_size * done_rows / spent:.1f} rows/s overall; "
+              f"includes the evaluations and checkpoints inside the epoch)")
         val = validate(model, codec, device, val_rows, coefs, val_sample, image_size)
         best_val = min(best_val, val)
         rewards = evaluate_rewards(model, val_rows, sample_size=300, seed=epoch,
                                    image_size=image_size, device=device)
-        print(f"[epoch {epoch}] val_loss={val:.4f} (best={best_val:.4f}) rewards={rewards}")
+        print(f"[epoch {epoch}] val_loss={val:.4f} (best={best_val:.4f}) rewards={rewards}" + trajectory_val_note())
         wandb_log({"val/epoch_loss": val, "epoch": epoch})
         save_checkpoint(prefix, model, optimizer, epoch, len(order), global_step, best_val,
                         val_loss=val, epoch_complete=True, rl_baseline=rl_baseline)
@@ -2192,6 +3524,7 @@ def train(device, vae_enabled, rank=0, world_size=1):
     # per-component files directly (see above), which persist regardless of
     # this stripping, so this can run immediately after either stage
     # finishes rather than being deferred until the VAE stage completes too.
+    _require_last_checkpoint_saved()
     _strip_training_state(f"{prefix}_expert_registry")
     best_reasoning = find_weights(f"{prefix}_expert", "best")
     latest_reasoning = find_weights(f"{prefix}_expert", "latest")
@@ -2203,14 +3536,52 @@ def train(device, vae_enabled, rank=0, world_size=1):
 class ReasoningVAEForStage(nn.Module):
     """Thin re-export so train() doesn't need to reach into
     models.Experts.Reasoning's private-ish internals more than once --
-    just constructs the real ReasoningVAE."""
-    def __new__(cls, d_model):
+    just constructs the real ReasoningVAE (guided=True: the ReGuLaR-style prior from the worked solution, Round 10)."""
+    def __new__(cls, d_model, guided=False):
         from models.Experts.Reasoning import ReasoningVAE
-        return ReasoningVAE(d_model)
+        return ReasoningVAE(d_model, guided=guided)
+
+
+def split_segments(text, k):
+    """The worked solution cut into at most k contiguous segments of about equal length at sentence or line ends (ReGuLaR splits the chain into K segments; here K is the number of
+    reasoning steps of the TRM). Fewer sentences than k give fewer segments; no text gives none."""
+    parts = [x.strip() for x in re.split(r"(?<=[.!?:;])\s+|\n+", text or "") if x and x.strip()]
+    if len(parts) <= k:
+        return parts
+    target, segs, cur, acc = sum(len(x) for x in parts) / k, [], [], 0.0
+    for x in parts:
+        cur.append(x)
+        acc += len(x)
+        if acc >= target and len(segs) < k - 1:
+            segs.append(" ".join(cur))
+            cur, acc = [], 0.0
+    if cur:
+        segs.append(" ".join(cur))
+    return segs
+
+
+@torch.no_grad()
+def segment_features(model, text, k):
+    """[1, n_segments, D]: the mean-pooled output of the FROZEN text encoder for each segment of the solution (the prior's input), or None when there is no text. The same encoder that
+    reads the question; no gradient reaches it."""
+    segs = split_segments(text, k)
+    if not segs:
+        return None
+    encoder = model.encoder_registry.get_encoder("text")
+    return torch.stack([encoder(seg).float().mean(dim=1).squeeze(0) for seg in segs]).unsqueeze(0)
 
 
 def _build_optimizer(model, reasoning_expert, hp, vae_enabled):
+    # decoder_lr_scale (Round 5, default 1.0 = the parameter groups below exactly as before): the text_output decoder alone trains at a fraction of the
+    # learning rate, in a group of its own (appended last, so a run's groups are the same whenever it is resumed with the same setting).
+    scale = HYPERPARAMS["decoder_lr_scale"]
+    decoder_ids = {id(p) for p in model.expert_registry.get_expert("text_output").parameters()} if scale != 1.0 else set()
     if not vae_enabled or reasoning_expert.vae is None:
+        if scale != 1.0:
+            rest = [p for p in model.parameters() if p.requires_grad and id(p) not in decoder_ids]
+            decoder = [p for p in model.parameters() if p.requires_grad and id(p) in decoder_ids]
+            return torch.optim.AdamW([{"params": rest, "lr": hp["learning_rate"]}, {"params": decoder, "lr": hp["learning_rate"] * scale}],
+                                     weight_decay=hp["weight_decay"])
         return torch.optim.AdamW(
             (p for p in model.parameters() if p.requires_grad),
             lr=hp["learning_rate"], weight_decay=hp["weight_decay"],
@@ -2218,6 +3589,7 @@ def _build_optimizer(model, reasoning_expert, hp, vae_enabled):
     # VAE stage: the reasoning core (trm/act/bar/memory_lookback) trains at
     # a "near frozen" fraction of the tuned LR -- the VAE bolts on and
     # learns at the full rate. See HYPERPARAMS["vae_lr_scale"].
+    core_scale = 1.0 if MIX == r2t_data.MIX_V3 else HYPERPARAMS["vae_lr_scale"]       # v3: the core and the VAE are trained together from the start (no near-frozen core)
     vae_param_ids = {id(p) for p in reasoning_expert.vae.parameters()}
     reasoning_core_params = [
         p for p in reasoning_expert.parameters()
@@ -2234,9 +3606,18 @@ def _build_optimizer(model, reasoning_expert, hp, vae_enabled):
     other_params = [p for p in model.parameters()
                     if p.requires_grad and id(p) not in reasoning_ids]
 
+    if scale != 1.0:
+        decoder_params = [p for p in other_params if id(p) in decoder_ids]
+        other_params = [p for p in other_params if id(p) not in decoder_ids]
+        return torch.optim.AdamW([
+            {"params": other_params, "lr": hp["learning_rate"]},
+            {"params": reasoning_core_params, "lr": hp["learning_rate"] * core_scale},
+            {"params": vae_params, "lr": hp["learning_rate"]},
+            {"params": decoder_params, "lr": hp["learning_rate"] * scale},
+        ], weight_decay=hp["weight_decay"])
     return torch.optim.AdamW([
         {"params": other_params, "lr": hp["learning_rate"]},
-        {"params": reasoning_core_params, "lr": hp["learning_rate"] * HYPERPARAMS["vae_lr_scale"]},
+        {"params": reasoning_core_params, "lr": hp["learning_rate"] * core_scale},
         {"params": vae_params, "lr": hp["learning_rate"]},
     ], weight_decay=hp["weight_decay"])
 
@@ -2247,55 +3628,46 @@ def _build_optimizer(model, reasoning_expert, hp, vae_enabled):
 # full PPO/GAE build-out. No Qwen dependency at all.
 # --------------------------------------------------------------------------- #
 def reasoning_rl(device, rank=0, world_size=1):
-    from dist_utils import barrier, broadcast_parameters, is_main_process, sync_gradients
+    from dist_utils import barrier, broadcast_parameters, is_main_process, rank0_first, sync_gradients
+    rl_prefix = phase_prefix(PHASE)          # at call time: reasoning_rl (v1/v2), reasoning_rl_text or reasoning_rl_image (v3)
 
     is_distributed = world_size > 1
     main = is_main_process(rank)
     if main:
         print("\n===== TRAINING: reasoning_to_text (rl) =====")
+        checkpoint_space_preflight(WEIGHTS_DIR, CKPT_PREFLIGHT_GB)
 
-    train_rows = load_rows(TRAIN_DIR)
+    if MIX:      # the v2 RL pool has its own text sets (r2t_data rl_text): build them if the launcher's --prepare_data_only step did not (the original path reuses vae_image's data)
+        rank0_first(rank, world_size, ensure_dataset_ready)
+    train_rows, _, _ = phase_train_rows()
     gcfg = HYPERPARAMS["global"]
     rl_cfg = HYPERPARAMS["rl"]
+    if main:
+        print(f"[reasoning] mix {MIX or 'v1 (the original mixes)'} | image input: " + (f"full size (longest side at most {FULL_RES_MAX_SIDE} px)" if FULL_RES
+                                                                                     else f"{gcfg['image_size']} x {gcfg['image_size']} squash") + f" | {len(train_rows)} rows in the pool")
     image_size = gcfg["image_size"]
+    if main:       # the character space of the weights this stage writes (text_escape.py, Round 5); no text replay in this stage (see the docstring)
+        text_escape.write_marker(WEIGHTS_DIR, rl_prefix, text_layer())
 
     model = build_model(device, gcfg["d_model"], gcfg["half_precision_encoder"])
     reasoning_expert = model.expert_registry.get_expert("reasoning")
     expert = model.expert_registry.get_expert("text_output")
 
-    # Continue from the VAE stage's finished reasoning core (falling back to
-    # the TRM stage's if the VAE stage hasn't produced one yet for some
-    # reason); text_output already gets warm-started inside build_model via
-    # its own permanent artifact lookup.
-    best_reasoning = (
-        find_weights("reasoning_vae_expert", "best") or find_weights("reasoning_vae_expert", "latest")
-        or find_weights("reasoning_trm_expert", "best") or find_weights("reasoning_trm_expert", "latest")
-    )
-    if best_reasoning:
-        try:
-            reasoning_expert.set_vae(ReasoningVAEForStage(gcfg["d_model"]).to(device))
-            reasoning_expert.load_weights(best_reasoning, map_location=device)
-            if main:
-                print(f"[reasoning_rl] resumed reasoning core from {os.path.basename(best_reasoning)}")
-        except Exception as e:
-            if main:
-                print(f"[reasoning_rl] WARNING: could not load {best_reasoning} with VAE "
-                      f"attached ({e}); retrying without VAE")
-            reasoning_expert.vae = None
-            reasoning_expert.load_weights(best_reasoning, map_location=device)
-    elif main:
-        print("[reasoning_rl] WARNING: no trained reasoning_expert checkpoint found; "
-              "starting the RL stage from an untrained reasoning core.")
+    # build_model() warm-started everything from the vae_image phase (reasoning expert, VAE, text_output, combine, router).
+    # a VAE only where the phase has one: the original `rl` phase (v1/v2) always did and still does; v3 rl_text has the chosen architecture's, which build_model has already loaded with the
+    # weights. The TRM arm has none, and a randomly initialised one attached here would have perturbed the pretrained block before RL began (found 2026-11-30 reading this path for the first run).
+    if PHASE_CFG.get("vae") and reasoning_expert.vae is None:
+        reasoning_expert.set_vae(ReasoningVAEForStage(gcfg["d_model"], guided=(PHASE_CFG["vae"] == "guided")).to(device))
 
     optimizer = torch.optim.AdamW(
         (p for p in model.parameters() if p.requires_grad), lr=rl_cfg["learning_rate"],
     )
 
     er_path, training_state = _load_weights_with_fallback(
-        model.expert_registry, "reasoning_rl_expert_registry", device)
+        model.expert_registry, f"{rl_prefix}_expert_registry", device)
     start_iter, baseline = 0, 0.0
     if training_state:
-        for module, name in ((model.combine, "reasoning_rl_combine"), (model.router, "reasoning_rl_router")):
+        for module, name in ((model.combine, f"{rl_prefix}_combine"), (model.router, f"{rl_prefix}_router")):
             _load_weights_with_fallback(module, name, device)
         optimizer.load_state_dict(training_state["optimizer_state"])
         torch.set_rng_state(training_state["rng"].cpu())
@@ -2319,9 +3691,8 @@ def reasoning_rl(device, rank=0, world_size=1):
         batch_reward, batch_logprob, batch_pooled_state = [], [], []
         for _ in range(rl_cfg["batch_size"]):
             row = train_rows[rng.randrange(len(train_rows))]
-            needs_reasoning = row["source"] in REASONING_SOURCES
-            image_tensor = (_load_image_tensor(row["image"], image_size).to(device)
-                            if row.get("image") is not None else None)
+            needs_reasoning = row_needs_reasoning(row)
+            image_tensor = _row_image_tensor(row, image_size, device)
             # Inlines _reasoned_state's logic (rather than calling it directly)
             # to keep a handle on encode_to_state's raw output specifically --
             # see koleo_loss's docstring for why this targets combine/router's
@@ -2334,7 +3705,7 @@ def reasoning_rl(device, rank=0, world_size=1):
             batch_pooled_state.append(raw_state.mean(dim=1).squeeze(0))
             state = raw_state
             if needs_reasoning:
-                _, state = reasoning_expert(state)
+                state = _apply_reasoning(reasoning_expert, state)
             gen, _, logprob = expert.forward(
                 state, max_length=gcfg["max_target_len"], return_logprob=True,
             )
@@ -2369,7 +3740,8 @@ def reasoning_rl(device, rank=0, world_size=1):
             wandb_log({"rl/mean_reward": rewards_t.mean().item(), "rl/baseline": baseline,
                       "rl/pg_loss": pg_loss.item(), "rl/iter": it})
 
-        if main and (it + 1) % 50 == 0:
+        if main and ((it + 1) % 50 == 0 or it + 1 == rl_cfg["iters"]):
+            # (the last iteration is saved too, so a run whose length is not a multiple of 50 still leaves final weights)
             # No val_loss metric exists for the RL stage, so only ever a
             # "latest" tag gets written -- see save_checkpoint's docstring
             # for why the training-state payload only ever belongs on
@@ -2386,11 +3758,11 @@ def reasoning_rl(device, rank=0, world_size=1):
             }
             os.makedirs(WEIGHTS_DIR, exist_ok=True)
             try:
-                rp = weight_path("reasoning_rl_expert", "latest", it + 1, 0, epoch_complete=False)
-                tp = weight_path("reasoning_rl_text_output", "latest", it + 1, 0, epoch_complete=False)
-                cp = weight_path("reasoning_rl_combine", "latest", it + 1, 0, epoch_complete=False)
-                rtp = weight_path("reasoning_rl_router", "latest", it + 1, 0, epoch_complete=False)
-                erp = weight_path("reasoning_rl_expert_registry", "latest", it + 1, 0, epoch_complete=False)
+                rp = weight_path(f"{rl_prefix}_expert", "latest", it + 1, 0, epoch_complete=False)
+                tp = weight_path(f"{rl_prefix}_text_output", "latest", it + 1, 0, epoch_complete=False)
+                cp = weight_path(f"{rl_prefix}_combine", "latest", it + 1, 0, epoch_complete=False)
+                rtp = weight_path(f"{rl_prefix}_router", "latest", it + 1, 0, epoch_complete=False)
+                erp = weight_path(f"{rl_prefix}_expert_registry", "latest", it + 1, 0, epoch_complete=False)
 
                 reasoning_expert.store_weights(WEIGHTS_DIR, os.path.basename(rp))
                 expert.store_weights(WEIGHTS_DIR, os.path.basename(tp))
@@ -2400,22 +3772,26 @@ def reasoning_rl(device, rank=0, world_size=1):
                     WEIGHTS_DIR, os.path.basename(erp), extra=training_state,
                 )
 
-                _prune_other_tagged_files("reasoning_rl_expert", "latest", rp)
-                _prune_other_tagged_files("reasoning_rl_text_output", "latest", tp)
-                _prune_other_tagged_files("reasoning_rl_combine", "latest", cp)
-                _prune_other_tagged_files("reasoning_rl_router", "latest", rtp)
-                _prune_other_tagged_files("reasoning_rl_expert_registry", "latest", erp)
+                _prune_other_tagged_files(f"{rl_prefix}_expert", "latest", rp)
+                _prune_other_tagged_files(f"{rl_prefix}_text_output", "latest", tp)
+                _prune_other_tagged_files(f"{rl_prefix}_combine", "latest", cp)
+                _prune_other_tagged_files(f"{rl_prefix}_router", "latest", rtp)
+                _prune_other_tagged_files(f"{rl_prefix}_expert_registry", "latest", erp)
             except (RuntimeError, OSError) as e:
+                suffix = _checkpoint_failed(e, f"RL iteration {it + 1}")
                 print(f"[checkpoint] RL checkpoint save failed at iter {it + 1} even "
                       f"after retries ({e}); skipping this checkpoint and continuing "
-                      f"training -- will try again at the next interval.")
+                      f"training -- will try again at the next interval." + suffix)
+            else:
+                _checkpoint_ok()
 
     _barrier(is_distributed)
     if not main:
         return
-    _strip_training_state("reasoning_rl_expert_registry")
+    _require_last_checkpoint_saved()
+    _strip_training_state(f"{rl_prefix}_expert_registry")
     print("\n[done] reasoning_to_text (rl) training complete.")
-    latest_reasoning = find_weights("reasoning_rl_expert", "latest")
+    latest_reasoning = find_weights(f"{rl_prefix}_expert", "latest")
     print(f"[final weights] reasoning_expert -> {latest_reasoning}")
 
 
@@ -2423,63 +3799,68 @@ def reasoning_rl(device, rank=0, world_size=1):
 # Stage driver
 # --------------------------------------------------------------------------- #
 def run_stages(args, device, rank=0, world_size=1):
+    """Runs the next unfinished stage of the selected phase (R2T_PHASE), then stops for review; resubmit to continue. A phase whose
+    predecessor has not finished its training stage is refused."""
     from dist_utils import barrier, is_main_process
 
     is_distributed = world_size > 1
     main = is_main_process(rank)
     progress = load_progress()
+    if main:
+        print(f"\n[phase] {PHASE}: stages {list(PHASE_CFG['stages'])}, done {progress['completed']}, "
+              f"predecessor {PHASE_CFG['predecessor']}, selector {SELECTOR}")
 
-    if "traj_gen" not in progress["completed"]:
-        if main:
-            generate_trajectories(device)
-            mark_stage_done("traj_gen")
-        barrier(is_distributed)
-        if main:
-            print("\n*** Stage 'traj_gen' complete. Stopping for review. "
-                  "Re-submit the job to continue with tuning. ***")
-        return
+    if PHASE_CFG.get("ready") is False:
+        raise RuntimeError(f"phase {PHASE} is defined but not wired yet: its warm start combines the image stage's combine/router/decoder with the reasoning expert of rl_text "
+                           f"(CHANGELOG_reasoning_to_text.md Round 10, 'not built'); it is built when the image stage has run.")
+    if PHASE_CFG.get("vae") == "guided" and not GUIDED_VAE_IMPLEMENTED:
+        raise RuntimeError(f"phase {PHASE} trains the ReGuLaR-style guided VAE, which is not implemented in this version of the script yet (CHANGELOG_reasoning_to_text.md Round 10).")
+    if PHASE_CFG.get("needs_arch") and ARCH is None:
+        raise RuntimeError(f"phase {PHASE} continues from the architecture you pick after comparing the two text arms: set R2T_ARCH=trm or R2T_ARCH=trmvae "
+                           f"(the same value in every later phase).")
+    if PHASE_CFG.get("needs_aligned") and not ALIGNED_PREFIX:
+        raise RuntimeError(f"phase {PHASE} continues from the OCR stage that was run from the chosen architecture's weights: set R2T_ALIGNED_PREFIX to that run's prefix "
+                           f"(OCR2T_STAGE_PREFIX, for example ocr3t); the OCR stage must have passed its gate 'ocr_stage' (sbatch eval_ocr_docvqa.sh --stage-prefix ...).")
+    if not COLD_START and not predecessor_complete(PHASE):
+        raise RuntimeError(f"phase {PHASE} continues from phase {PHASE_CFG['predecessor']}, whose training stage has not finished "
+                           f"({phase_progress_path(PHASE_CFG['predecessor'])}). Run R2T_PHASE={PHASE_CFG['predecessor']} first "
+                           f"(R2T_COLD_START=1 overrides).")
 
-    if "tune" not in progress["completed"]:
-        if main:
-            init_wandb(args.wandb_key, "tune")
-            tune(device)
-            mark_stage_done("tune")
-            finish_wandb()
-            print("\n*** Stage 'tune' complete. Stopping for review. "
-                  "Re-submit the job to continue with training. ***")
-        barrier(is_distributed)
-        return
-
-    if "reasoning_train_trm" not in progress["completed"]:
-        if main:
-            init_wandb(args.wandb_key, "reasoning_train_trm")
-        train(device, vae_enabled=False, rank=rank, world_size=world_size)
-        if main:
-            mark_stage_done("reasoning_train_trm")
-            finish_wandb()
-        barrier(is_distributed)
-        return
-
-    if "reasoning_train_vae" not in progress["completed"]:
-        if main:
-            init_wandb(args.wandb_key, "reasoning_train_vae")
-        train(device, vae_enabled=True, rank=rank, world_size=world_size)
-        if main:
-            mark_stage_done("reasoning_train_vae")
-            finish_wandb()
-        barrier(is_distributed)
-        return
-
-    if "reasoning_rl" not in progress["completed"]:
-        if main:
-            init_wandb(args.wandb_key, "reasoning_rl")
-        reasoning_rl(device, rank=rank, world_size=world_size)
-        if main:
-            mark_stage_done("reasoning_rl")
-            finish_wandb()
+    for stage in PHASE_CFG["stages"]:
+        if stage in progress["completed"]:
+            continue
+        if stage == "traj_gen":
+            if main:
+                generate_trajectories(device)
+                mark_stage_done("traj_gen")
+            barrier(is_distributed)
+            if main:
+                print("\n*** Stage 'traj_gen' complete. Stopping for review. Re-submit the job to continue. ***")
+            return
+        if stage == "tune":
+            if main:
+                init_wandb(args.wandb_key, f"{PHASE}_tune")
+                tune(device)
+                mark_stage_done("tune")
+                finish_wandb()
+                print("\n*** Stage 'tune' complete. Stopping for review. Re-submit the job to continue with training. ***")
+            barrier(is_distributed)
+            return
+        if stage == "train":
+            if main:
+                init_wandb(args.wandb_key, f"{PHASE}_train")
+            if PHASE in RL_PHASES:
+                reasoning_rl(device, rank=rank, world_size=world_size)
+            else:
+                train(device, vae_enabled=PHASE_CFG["vae"], rank=rank, world_size=world_size)
+            if main:
+                mark_stage_done("train")
+                finish_wandb()
+            barrier(is_distributed)
+            return
 
     if main:
-        print("\nAll reasoning_to_text stages complete.")
+        print(f"\nAll stages of phase {PHASE} complete.")
 
 
 # --------------------------------------------------------------------------- #
