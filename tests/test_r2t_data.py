@@ -377,25 +377,32 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(R.parse_arch("TRMVAE"), "trmvae")
         with self.assertRaises(ValueError):
             R.parse_arch("vae")
-        self.assertEqual(list(R.PHASES_V3), ["trm_text", "trmvae_text", "dec_text", "trm2_text", "trm3_text", "trm3p_text", "ocr_reason", "rl_text", "image_reason", "rl_image"])
+        self.assertEqual(list(R.PHASES_V3), ["trm_text", "trmvae_text", "dec_text", "trm2_text", "trm3_text", "trm3p_text", "cot_text", "ocr_reason", "rl_text", "image_reason", "rl_image"])
         # the control: the arms' rows and start, the reasoning module off, and only the control (the arms and the later phases keep "reasoning" True)
         for k in ("sources", "tiers", "folder", "predecessor", "replay", "kind"):
             self.assertEqual(R.PHASES_V3["dec_text"][k], R.PHASES_V3["trm_text"][k], k)
         self.assertIs(R.PHASES_V3["dec_text"]["reasoning"], False)
         self.assertEqual(R.PHASES_V3["dec_text"]["stages"], ("train",))
         self.assertEqual({p: c["reasoning"] for p, c in R.reasoning_phases("v3", "trm").items()},
-                         {"trm_text": True, "trmvae_text": True, "dec_text": False, "trm2_text": True, "trm3_text": True, "trm3p_text": True, "ocr_reason": True, "rl_text": True, "image_reason": True, "rl_image": True})
+                         {"trm_text": True, "trmvae_text": True, "dec_text": False, "trm2_text": True, "trm3_text": True, "trm3p_text": True, "cot_text": True, "ocr_reason": True, "rl_text": True, "image_reason": True, "rl_image": True})
         # the depth-trained arm (Round 12): arm A's rows, start and no VAE; only the recursion differs, and only this phase carries it
         for k in ("sources", "tiers", "folder", "predecessor", "replay", "kind", "vae"):
             self.assertEqual(R.PHASES_V3["trm2_text"][k], R.PHASES_V3["trm_text"][k], k)
         self.assertEqual(R.PHASES_V3["trm2_text"]["stages"], ("train",))
-        self.assertEqual({p: c["recursion"] for p, c in R.reasoning_phases("v3", "trm").items() if c["recursion"]}, {"trm2_text": "v2", "trm3_text": "v2", "trm3p_text": "v2"})
+        self.assertEqual({p: c["recursion"] for p, c in R.reasoning_phases("v3", "trm").items() if c["recursion"]}, {"trm2_text": "v2", "trm3_text": "v2", "trm3p_text": "v2", "cot_text": "v2"})
         # the context arms (Round 15): the same rows and start, the block also reads the question's tokens; trm3p is the one-step ablation
         for ph in ("trm3_text", "trm3p_text"):
             for k in ("sources", "tiers", "folder", "predecessor", "replay", "kind", "vae", "stages"):
                 self.assertEqual(R.PHASES_V3[ph][k], R.PHASES_V3["trm2_text"][k], (ph, k))
         ctx = {p: (c["context"], c["depth"]) for p, c in R.reasoning_phases("v3", "trm").items() if c["context"]}
-        self.assertEqual(ctx, {"trm3_text": ("tokens", None), "trm3p_text": ("tokens", ((1, 1), 1))})
+        self.assertEqual(ctx, {"trm3_text": ("tokens", None), "trm3p_text": ("tokens", ((1, 1), 1)), "cot_text": ("tokens", None)})
+        # the chain-of-thought arm (Round 19): the same rows and start again (no data of its own); the only phase with a readout while another architecture is chosen
+        for k in ("sources", "tiers", "folder", "predecessor", "replay", "kind", "vae", "stages"):
+            self.assertEqual(R.PHASES_V3["cot_text"][k], R.PHASES_V3["trm2_text"][k], k)
+        self.assertEqual([p for p, c in R.reasoning_phases("v3", "trm").items() if c["readout"]], ["cot_text"])
+        later = R.reasoning_phases("v3", "cot")
+        self.assertEqual([p for p, c in later.items() if c["readout"]], ["cot_text", "ocr_reason", "rl_text", "image_reason", "rl_image"])
+        self.assertEqual((later["ocr_reason"]["predecessor"], later["ocr_reason"]["replay"], later["ocr_reason"]["vae"]), ("cot_text", ("cot_text",), False))
         self.assertEqual(R.PHASES_V3["trm_text"]["sources"], R.PHASES_V3["trmvae_text"]["sources"])      # the arms are matched: same rows
         self.assertEqual(R.PHASES_V3["trm_text"]["tiers"], R.PHASES_V3["trmvae_text"]["tiers"])
         self.assertEqual(R.reasoning_phases("v3", "trmvae")["ocr_reason"]["predecessor"], "trmvae_text")

@@ -27,7 +27,7 @@ STATE = os.environ.get("R2T_STATE_DIR", ROOT)
 DATA_V2 = os.path.join(SCRATCH, "reasoning_to_text_data", "v2")
 TEXT_SOURCES = ["numinamath", "gsm8k", "commonsenseqa", "logi_glue", "truthfulqa", "metamath", "openmath2", "ruletaker", "strategyqa", "drop", "qasc", "finqa"]
 EXTRA_SOURCES = ["aqua_rat", "mathinstruct", "hendrycks_math", "hotpot_qa", "tat_qa"]
-ARCH_PHASE = {"trm": "trm_text", "trmvae": "trmvae_text"}
+ARCH_PHASE = {"trm": "trm_text", "trmvae": "trmvae_text", "cot": "cot_text"}
 FORMAT_VERSION = 2
 RESULTS = []
 
@@ -134,9 +134,9 @@ def check_progress(phase):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--phase", required=True, choices=["trm_text", "trmvae_text", "dec_text", "trm2_text", "trm3_text", "trm3p_text", "ocr_reason", "rl_text"])
+    ap.add_argument("--phase", required=True, choices=["trm_text", "trmvae_text", "dec_text", "trm2_text", "trm3_text", "trm3p_text", "cot_text", "ocr_reason", "rl_text"])
     ap.add_argument("--stage", default=None, choices=["tune", "train"], help="default: the phase's next unfinished stage")
-    ap.add_argument("--arch", default=os.environ.get("R2T_ARCH"), choices=[None, "trm", "trmvae"])
+    ap.add_argument("--arch", default=os.environ.get("R2T_ARCH"), choices=[None, "trm", "trmvae", "cot"])
     a = ap.parse_args()
 
     print(f"[preflight] phase {a.phase} | weights {WEIGHTS} | scratch {SCRATCH} | state {STATE}")
@@ -148,7 +148,7 @@ def main():
         return 0
     print(f"       stage to run: {stage}")
 
-    if a.phase in ("trm_text", "trmvae_text", "dec_text", "trm2_text", "trm3_text", "trm3p_text"):
+    if a.phase in ("trm_text", "trmvae_text", "dec_text", "trm2_text", "trm3_text", "trm3p_text", "cot_text"):
         init = os.environ.get("R2T_INIT_PREFIX")
         check(bool(init), "R2T_INIT_PREFIX names the start weights (the arms and the control all start from cb)", init or "set R2T_INIT_PREFIX=t2t_stage2_wide-bal_cb")
         if init:
@@ -168,12 +168,13 @@ def main():
         check_disk(25)
     else:
         arch = a.arch
-        check(arch is not None, "R2T_ARCH names the architecture picked after the arms comparison", arch or "set R2T_ARCH=trm or trmvae")
+        check(arch is not None, "R2T_ARCH names the architecture picked after the arms comparison", arch or "set R2T_ARCH=trm, trmvae or cot")
         if arch:
             check_start_weights(f"reasoning_{ARCH_PHASE[arch]}", "predecessor weights")
         gates_dir = os.environ.get("STAGE_GATE_DIR") or os.path.join(ROOT, "Logs", "gates")
         rl_from_arm = a.phase == "rl_text" and os.environ.get("R2T_RL_TEXT_FROM", "").strip().lower() == "arm"          # text-only RL without the OCR path: the text arms' gate only
-        for g in (["reasoning_text"] if rl_from_arm else (["reasoning_text", "ocr_encoder", "ocr_stage"] if a.phase in ("ocr_reason", "rl_text") else [])):
+        arm_gate = "cot_readout" if arch == "cot" else "reasoning_text"                   # the readable chain of thought has its own gate (eval_cot.py)
+        for g in ([arm_gate] if rl_from_arm else ([arm_gate, "ocr_encoder", "ocr_stage"] if a.phase in ("ocr_reason", "rl_text") else [])):
             p = os.path.join(gates_dir, g + ".json")
             ok = False
             if os.path.isfile(p):

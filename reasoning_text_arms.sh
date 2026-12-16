@@ -17,6 +17,11 @@
 #   ./reasoning_text_arms.sh rl_text     # TEXT-ONLY RL (CHANGELOG_reasoning_to_text.md Round 17; the user's decision of 2026-11-30: it can skip OCR): the small REINFORCE stage from the chosen text arm
 #                                        #   (R2T_ARCH, default trm; its gate 'reasoning_text' must have passed), replaying text rows only, no OCR encoder; weights reasoning_rl_text_*. The RL text sets
 #                                        #   (deepscaler, openr1, eurus, bigmath) must be built first: R2T_MIX=v3 R2T_PHASE=rl_text sbatch reasoning_prepare_data.sh; the pre-flight says if they are not.
+#   ./reasoning_text_arms.sh cot         # THE READABLE, STEERABLE CHAIN OF THOUGHT (Logs/REASONING_COT_DESIGN.md): a fixed loop of R2T_COT_STEPS (4) steps; the decoder reads each step as a short
+#                                        #   thought and the last as the answer; thoughts can be steered by a guide; arm A's rows, start weights and tuned hyper-parameters. Weights
+#                                        #   reasoning_cot_text_*. Submit only after sbatch smoke_cot.sh says ALL CHECKS OK. Then sbatch eval_cot.sh (gate cot_readout).
+#                                        #   Text-only RL on it: R2T_ARCH=cot sbatch smoke_rl_text.sh, then (ALL CHECKS OK) R2T_ARCH=cot SUBMIT=1 ./reasoning_text_arms.sh rl_text,
+#                                        #   then sbatch eval_cot.sh --after-rl (did the trace survive RL?)
 #   SUBMIT=1 ./reasoning_text_arms.sh arm_a
 #
 # The settings below are the ones the local mocks and the cluster mock of 2026-11-10 ran (the decoder keeps writing long text because of the text replay and the worked-solution
@@ -28,11 +33,12 @@ PROJECT_DIR="${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}"
 # <<< secrets
 STEP="${1:-}"
 case "$STEP" in
-    tune|arm_a|arm_b|control|trm2|trm3|trm3p|rl_text) ;;
-    *) echo "usage: $0 tune|arm_a|arm_b|control|trm2|trm3|trm3p|rl_text   (SUBMIT=1 to submit; see the header)"; exit 2 ;;
+    tune|arm_a|arm_b|control|trm2|trm3|trm3p|cot|rl_text) ;;
+    *) echo "usage: $0 tune|arm_a|arm_b|control|trm2|trm3|trm3p|cot|rl_text   (SUBMIT=1 to submit; see the header)"; exit 2 ;;
 esac
 cd "$PROJECT_DIR" || exit 1
 
+USER_OVERRIDES=0; [ -n "${R2T_OVERRIDES:-}" ] && USER_OVERRIDES=1
 export R2T_MIX=v3
 export R2T_INIT_PREFIX="${R2T_INIT_PREFIX:-t2t_stage2_wide-bal_cb}"
 export R2T_SELECTOR="${R2T_SELECTOR:-fixed}"
@@ -53,6 +59,9 @@ case "$STEP" in
     trm2)  export R2T_PHASE=trm2_text;   SBATCH_ARGS="--job-name=r2t_trm2_text";   STAGE=train ;;
     trm3)  export R2T_PHASE=trm3_text;   SBATCH_ARGS="--job-name=r2t_trm3_text";   STAGE=train ;;
     trm3p) export R2T_PHASE=trm3p_text;  SBATCH_ARGS="--job-name=r2t_trm3p_text";  STAGE=train ;;
+    cot)   export R2T_PHASE=cot_text;    SBATCH_ARGS="--job-name=r2t_cot_text";    STAGE=train
+           export R2T_COT_STEPS="${R2T_COT_STEPS:-4}" R2T_COT_THOUGHT_TOKENS="${R2T_COT_THOUGHT_TOKENS:-48}" R2T_COT_THOUGHT_COEF="${R2T_COT_THOUGHT_COEF:-1.0}" R2T_COT_GUIDE_PROB="${R2T_COT_GUIDE_PROB:-0.5}" R2T_COT_COUNTER_PROB="${R2T_COT_COUNTER_PROB:-0.5}"
+           [ "$USER_OVERRIDES" = "1" ] || export R2T_OVERRIDES='{"epochs": 3, "decoder_lr_scale": 0.1}' ;;        # the whole-solution term of the other arms is replaced by the per-step thoughts
     rl_text) export R2T_PHASE=rl_text;   SBATCH_ARGS="--job-name=r2t_rl_text";     STAGE=train
              export R2T_ARCH="${R2T_ARCH:-trm}" R2T_RL_TEXT_FROM=arm
              unset R2T_OVERRIDES ;;                                # the arms' overrides (epochs, worked-solution term, decoder rate) are for the supervised stages; RL reads its own settings

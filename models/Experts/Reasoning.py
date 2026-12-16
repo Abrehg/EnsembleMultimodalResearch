@@ -259,6 +259,39 @@ class ReasoningExpert(nn.Module):
         self.context_enabled: bool = False
         self.require_context: bool = False
 
+        # Guided thoughts and the step hook (Logs/REASONING_COT_DESIGN.md): a text can steer one step through the cross-attention memory (its token features, projected by parameters of
+        # their own), and a hook may read or move the state after any step. Off by default; configure_guidance() registers the three parameters, so other arms' state dicts are unchanged.
+        self.guidance_enabled: bool = False
+        self._step_guides: Optional[list] = None         # for the NEXT forward call only: entry k = tokens [B, M, D] for step k+1, or None
+        self._step_hook = None                           # fn(k, h) -> h, k = 1..K; stays until cleared
+
+    def configure_guidance(self):
+        """Switch on the guidance input of the fixed-depth loop (created on the block's own device and dtype, as the context path)."""
+        d = self.d_model
+        if getattr(self, "guide_proj", None) is None:
+            ref = next(self.parameters())
+            self.guide_norm = nn.LayerNorm(d).to(device=ref.device, dtype=ref.dtype)
+            self.guide_proj = nn.Linear(d, d).to(device=ref.device, dtype=ref.dtype)
+            self.guide_type = nn.Parameter(torch.randn(1, 1, d, device=ref.device, dtype=ref.dtype) * 0.02)
+        self.guidance_enabled = True
+
+    def disable_guidance(self):
+        for name in ("guide_norm", "guide_proj", "guide_type"):
+            if hasattr(self, name):
+                delattr(self, name)
+        self.guidance_enabled = False
+        self._step_guides = None
+
+    def set_step_guides(self, guides: Optional[list]):
+        """Guides for the next forward call only: a list whose entry k (0-based) steers step k+1 with the token features [B, M, D] of a text, or None for no guide at that step."""
+        if guides is not None and not self.guidance_enabled:
+            raise RuntimeError("step guides need configure_guidance() first")
+        self._step_guides = guides
+
+    def set_step_hook(self, hook):
+        """hook(k, h) -> h runs after step k = 1..K of the fixed-depth loop, before the state is used by anything later; None removes it."""
+        self._step_hook = hook
+
     def configure_recursion(self, train_depth, eval_depth):
         """Fixed-depth recursion: every call runs `K` steps of the same block (TRM block, then external-memory look-back if any, then BAR), no halting, and returns the state after the
         last step. K is drawn uniformly from the integers lo..hi (`train_depth` = (lo, hi)) on every call while the module is in training mode, and is `eval_depth` otherwise (it may
@@ -317,6 +350,7 @@ class ReasoningExpert(nn.Module):
         state), run K times; the output is the last state, there is no weighted average and no halting head in the path."""
         if self.vae is not None:
             raise NotImplementedError("fixed-depth recursion is the plain TRM block; the VAE variants keep the ACT loop")
+        guides, self._step_guides = self._step_guides, None          # one call only, also when the call fails
         B = state.size(0)
         K = random.randint(*self.train_depth) if self.training else int(self.eval_depth)
         ctx = self.context_memory(state, context)
@@ -324,15 +358,19 @@ class ReasoningExpert(nn.Module):
         buffer: list = []
         residual_stack: list = []
         steps: list = []
-        for _ in range(K):
+        for k in range(K):
             h_prev = h
-            memory = torch.cat([state] + ([ctx] if ctx is not None else []) + ([torch.cat(buffer, dim=1)] if buffer else []), dim=1)
+            guide = guides[k] if guides is not None and k < len(guides) else None
+            extra = [self.guide_proj(self.guide_norm(guide)) + self.guide_type] if guide is not None else []
+            memory = torch.cat([state] + ([ctx] if ctx is not None else []) + extra + ([torch.cat(buffer, dim=1)] if buffer else []), dim=1)
             h = self.trm(h, memory)
             if memory_vectors is not None:
                 h = self.memory_lookback(h, memory_vectors)
             residual = h - h_prev
             h = self.bar(h, residual_stack)
             residual_stack.append(residual)
+            if self._step_hook is not None:
+                h = self._step_hook(k + 1, h)
             buffer.append(h.mean(dim=1, keepdim=True))
             if self.keep_step_states:
                 steps.append(h)
@@ -371,6 +409,9 @@ class ReasoningExpert(nn.Module):
         """
         if self.depth_mode == "fixed":
             return self._forward_fixed(state, memory_vectors, context)
+        if self._step_guides is not None or self._step_hook is not None:
+            self._step_guides = None
+            raise NotImplementedError("step guides and the step hook are part of the fixed-depth recursion; configure_recursion() first")
         if self.context_enabled:
             raise NotImplementedError("the context input is part of the fixed-depth recursion; configure_recursion() first")
 

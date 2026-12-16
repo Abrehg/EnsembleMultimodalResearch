@@ -2,12 +2,12 @@
 
 A research codebase for a modular multimodal model: frozen encoders (text, vision, document-page OCR) feed one shared latent state, a router picks an expert, and the experts write the output. The central question of the project is whether **one reusable reasoning block** (a recurrent-depth transformer in the form of TRM) can be dropped into that state and raise accuracy across applications. The code trains the model stage by stage, with an acceptance test ("gate") between stages, and the repository also holds the evaluation, analysis and bookkeeping that go with each stage.
 
-*Status as of 2026-12-01. Everything below the progress table is written to be checked against the logs in [`Logs/`](Logs/).*
+*Status as of 2026-12-11. Everything below the progress table is written to be checked against the logs in [`Logs/`](Logs/).*
 
 ## Progress
 
 ```
-Pipeline  [████░░░░░░]  4 of 10 stages done · 2 in progress · 4 not started or blocked
+Pipeline  [████░░░░░░]  4 of 10 stages done · 3 in progress · 3 not started
 ```
 
 | # | Stage | Status | Where it stands |
@@ -15,21 +15,22 @@ Pipeline  [████░░░░░░]  4 of 10 stages done · 2 in progress
 | 1 | Text encoder pretraining | Done | Frozen from here on. |
 | 2 | Vision encoder pretraining | Done | Frozen from here on; its page-versus-blank sensitivity probe is not run yet. |
 | 3 | Text decoder (text-to-text, three stages) | Done | Decoder `cb` chosen as the base for every later stage (validation loss 3.7737). |
-| 4 | Reasoning block, text-only arms | Done | Gate passed, TRM chosen over TRM + guided VAE. A follow-up arm that gives the block token-level context (`trm3`) has finished training (validation loss 2.1713); its evaluation is pending. |
-| 5 | OCR encoder pretraining | In progress | Gate failed on the character-error-rate check; the decision on how to proceed is open (a gate-only re-judgement with a page-level read-out is ready to run). |
-| 6 | OCR-to-text stage | Blocked | Waits for the gate of stage 5. |
+| 4 | Reasoning block, text-only arms | In progress | The accuracy arms are trained and evaluated: none beats the decoder-only control. None of them produces a readable chain of thought, which is what the module is for, so a new arm (`cot`) is built. Its first GPU fit test failed; after fixing the causes it passed, and the full training run is next. |
+| 5 | OCR encoder pretraining | Done | Gate passed on 2026-12-08, judged by the page-level read-out (character error rate 0.26, limit 0.30; the learned reader reads at 0.55). |
+| 6 | OCR-to-text stage | In progress | The pilot's tuning is done; its one training epoch is next. |
 | 7 | Reasoning with OCR (`ocr_reason`) | Not started | Waits for stage 6. |
-| 8 | Text-only reinforcement learning (`rl_text`) | In progress | Code and CPU tests are done and it does not need OCR; three of its four training sets are built, the fourth (a gated dataset) is pending, and its GPU smoke test is pending. |
+| 8 | Text-only reinforcement learning (`rl_text`) | In progress | Code and CPU tests are done, it does not need OCR, and its four training sets are built. It will run on the `cot` block once that arm passes its gate. |
 | 9 | Image stages (image-to-text, image reasoning) | Built, not run | Opt-in code paths exist and are tested locally only. |
 | 10 | Image RL and the smaller student model | Not started | Follows the image stages. |
 
-**Target:** everything up to and including text-only RL by mid-December 2026.
+**Target:** the reasoning block with a readable, steerable trace, and text-only RL on it, by the end of December 2026.
 
 ### Findings so far
 
 - **Text decoder.** The final decoder writes answers of the right form and is stable under training, but it is not a standalone answerer: free-running generation on long targets loops, and final-answer accuracy on worked math is close to zero. These limits were not moved by decoder depth, text volume, the loss recipe or the data mix. Details: [`TEXT_TO_TEXT_SUMMARY.md`](TEXT_TO_TEXT_SUMMARY.md).
-- **Reasoning block, so far a null result on text.** Against a decoder-only control trained on the same rows, TRM scores 0.264 versus 0.263 macro reward (difference +0.001, 95% interval [-0.014, +0.016]); the large gain over the stage-1 decoder is the stage's training, not the block. A diagnosis found that the adaptive-halting loop stopped after its first step, so the recursion was never used; a fixed-depth, deeply supervised arm and a depth-8 confirmation did not beat the control either. Tests of the block on its own show the mechanism works (pointer chasing with context 1.000 versus 0.314 without, and extra steps at test time help). The working hypothesis is that the pooled state hands the block too little to reason over, which the token-context arm tests. Details: [`Logs/RUNS_CATALOG.md`](Logs/RUNS_CATALOG.md), [`Logs/CHANGELOG_reasoning_to_text.md`](Logs/CHANGELOG_reasoning_to_text.md).
-- **OCR encoder.** Per-patch character recognition is accurate (F1 about 0.98), but the page-level reader does not yet meet the acceptance threshold (character error rate 0.55 against a limit of 0.30), so the gate has not passed and the OCR stage has not started. Details: [`Logs/CHANGELOG_ocr_to_text.md`](Logs/CHANGELOG_ocr_to_text.md).
+- **Reasoning block, so far a null result on text.** Against a decoder-only control trained on the same rows, TRM scores 0.266 versus 0.264 macro reward (difference +0.002, 95% interval [-0.014, +0.017]); the large gain over the stage-1 decoder is the stage's training, not the block. A diagnosis found that the adaptive-halting loop stopped after its first step, so the recursion was never used; a fixed-depth, deeply supervised arm and a depth-8 confirmation did not beat the control either. Tests of the block on its own show the mechanism works (pointer chasing with context 1.000 versus 0.314 without, and extra steps at test time help). Giving the block the question's token features as context did not change this (0.265 versus 0.264). Details: [`Logs/RUNS_CATALOG.md`](Logs/RUNS_CATALOG.md), [`Logs/CHANGELOG_reasoning_to_text.md`](Logs/CHANGELOG_reasoning_to_text.md).
+- **Chain of thought.** The goal is one block reused in a loop whose every step can be read as text and steered. A decode of the trained arms shows they do not do that: the chosen arm stops after one step, and the deeper arms say the answer at every step. The `cot` arm trains each step to write what that step of a worked solution is about, can take a guide text at any thought step, and is judged by readings fixed in advance, including whether steering a thought changes the answer. In small local fit tests the thoughts are learned and a steering sentence seen in training is obeyed; copying a sentence never seen, and the effect of a thought on the answer, are not shown. No full training run yet. Details: [`Logs/REASONING_COT_DESIGN.md`](Logs/REASONING_COT_DESIGN.md).
+- **OCR encoder.** Per-patch character recognition is accurate (F1 about 0.98) and the characters of a page can be read from the encoder's output in order (error rate 0.26). A small learned reader on the same output does worse (0.55). Details: [`Logs/CHANGELOG_ocr_to_text.md`](Logs/CHANGELOG_ocr_to_text.md).
 
 ## The model
 
@@ -69,7 +70,8 @@ The project root holds what you run stage by stage; occasional tools and the uni
 | `ocr_read_pretrain.py`, `ocr_to_text.py` (+ `.sh`) | OCR encoder pretraining and the OCR-to-text stage; `ocr_prepare_data.sh` builds its data. |
 | `reasoning_to_text.py` (+ `.sh`), `r2t_data.py` | Reasoning stages (text arms, depth-trained arms, OCR reasoning, text-only RL) and their data layer; `reasoning_text_arms.sh` submits the arms, `reasoning_prepare_data.sh` builds the data. |
 | `image_to_text.py` (+ `.sh`), `img2t_data.py` | Image stage and its data layer; `image_prepare_data.sh` builds its data. |
-| `eval_reasoning_text.py`, `eval_ocr_docvqa.py`, `analyze_reasoning_module.py` (+ `.sh`) | Evaluation and analysis of the stages. |
+| `eval_reasoning_text.py`, `eval_cot.py`, `eval_ocr_docvqa.py`, `analyze_reasoning_module.py` (+ `.sh`) | Evaluation and analysis of the stages. |
+| `cot_trace.py` (+ `.sh`) | Read the chain of thought of the reasoning block, and steer it. |
 | `smoke_*.py` (+ `.sh`) | Short smoke tests that run what a job's first minutes do, before a long job is submitted. |
 | `stage_gates.py`, `reasoning_preflight.py`, `dist_utils.py`, `t2t_replay.py`, `text_escape.py`, `render_tatdqa_pages.py` | Gate enforcement, pre-flight checks and shared helpers. |
 | `training_scripts/` | The text-to-text stages and the dimension and stage-0 tuning scripts. |

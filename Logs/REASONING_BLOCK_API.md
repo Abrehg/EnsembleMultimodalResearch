@@ -45,9 +45,33 @@ _, new_state = block(state, context=tokens)                    # returns (None, 
 * `block.last_depth` is the number of steps the last call ran.
 * `block.disable_recursion()` / `block.disable_context()` return to the plain block and its original state dict.
 
+## Guides and the step hook (2026-12-07; fixed depth only)
+
+Two ways to act on a particular step from outside:
+
+```python
+block.configure_recursion((4, 4), 4)
+block.configure_guidance()                       # adds guide_norm, guide_proj, guide_type; call before loading a checkpoint that has them
+block.set_step_guides([g1, None, g3, None])      # for the NEXT call only: entry k steers step k+1 with token features [B, M, D]
+block.set_step_hook(lambda k, h: h)              # after step k = 1..K; what it returns is the state that follows; None removes it
+```
+
+A guide joins the cross-attention memory of its step only; its effect reaches later steps through the state. It steers nothing until the block has been **trained** with guides (the `cot` arm does). The hook needs no training: `cot_trace.nudge_hook` uses it to move a state toward a text by its gradient. Both raise in the ACT mode.
+
+## Reading and steering the chain of thought (arm `cot`)
+
+```python
+import cot_trace                                  # R2T_MIX=v3 R2T_PHASE=cot_text, as cot_trace.sh sets them
+model = cot_trace.load_cot_model("cuda")          # after_rl=True for the weights after text-only RL
+cot_trace.trace(model, "question", guides={1: "text"}, nudges={2: "text"})
+# -> {"steps": 4, "thoughts": [step 1, 2, 3], "answer": ..., "guided": [1], "nudged": [2]}
+```
+
+What the readout may be claimed to show, and the readings that test it: `REASONING_COT_DESIGN.md`.
+
 ## Checkpoints
 
-`block.state_dict()` of a block with context has five extra entries (`ctx_norm.*`, `ctx_proj.*`, `ctx_type`); a checkpoint with them does not load into a block without them (strict loading raises) and the reverse. Call `configure_context()` **before** loading. The depth settings are configuration, not parameters: the same weights run at any depth.
+A block with guidance has five more (`guide_norm.*`, `guide_proj.*`, `guide_type`). `block.state_dict()` of a block with context has five extra entries (`ctx_norm.*`, `ctx_proj.*`, `ctx_type`); a checkpoint with them does not load into a block without them (strict loading raises) and the reverse. Call `configure_context()` **before** loading. The depth settings are configuration, not parameters: the same weights run at any depth.
 
 ## What it can do, measured (CPU, tiny blocks; `tools/block_toy_tasks.py`, `RUNS_CATALOG.md` section 55)
 

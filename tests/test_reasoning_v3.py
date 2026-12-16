@@ -31,7 +31,7 @@ class TestPhaseTable(Child):
         ph = d["phases"]
         self.assertEqual(d["progress"], "reasoning_to_text_progress_trm_text_v2.json")           # v3 shares v2's files: an arm run under either name is the same run
         self.assertEqual((d["tag"], d["arch"], d["prefix"], d["train_dir"]), ("v2", None, "reasoning_trm_text", "v2:trm_text:train"))
-        self.assertEqual(list(ph), ["trm_text", "trmvae_text", "dec_text", "trm2_text", "trm3_text", "trm3p_text", "ocr_reason", "rl_text", "image_reason", "rl_image"])
+        self.assertEqual(list(ph), ["trm_text", "trmvae_text", "dec_text", "trm2_text", "trm3_text", "trm3p_text", "cot_text", "ocr_reason", "rl_text", "image_reason", "rl_image"])
         # the two arms: same rows, no predecessor (both start from the text_to_text weights), the VAE only in B, the tune stage only in A
         self.assertEqual((ph["trm_text"]["pred"], ph["trmvae_text"]["pred"]), (None, None))
         self.assertEqual((ph["trm_text"]["vae"], ph["trmvae_text"]["vae"]), (False, "guided"))
@@ -472,7 +472,7 @@ class TestRecursion(Child):
         self.assertEqual(d["trm3_text"], ["fixed", True, True, [2, 6], 4, 6, ctx_keys])
         self.assertEqual(d["trm3p_text"], ["fixed", True, True, [1, 1], 1, 1, ctx_keys])
         self.assertEqual(d["prefix"], ["reasoning_trm3_text", "reasoning_trm3p_text"])
-        self.assertEqual(set(d["arms"]), {"trm2", "trm3", "trm3p"})
+        self.assertEqual(set(d["arms"]), {"trm2", "trm3", "trm3p", "cot", "cot_rl"})
 
     def test_trm3_trains_with_the_question_tokens_as_context_and_the_decoder_never_sees_them(self):
         r = self.run_phase("trm3_text")

@@ -50,7 +50,7 @@ if ROOT not in sys.path:
 
 THRESHOLDS = {"reasoning_margin": 0.01, "vae_margin": 0.01, "regression": 0.03, "control_margin": 0.01}
 ARMS = {"cb": None, "dec": "reasoning_dec_text", "trm": "reasoning_trm_text", "trmvae": "reasoning_trmvae_text", "trm2": "reasoning_trm2_text",
-        "trm3": "reasoning_trm3_text", "trm3p": "reasoning_trm3p_text"}
+        "trm3": "reasoning_trm3_text", "trm3p": "reasoning_trm3p_text", "cot": "reasoning_cot_text", "cot_rl": "reasoning_rl_text"}
 MATH_SOURCES = ("gsm8k", "metamath", "numinamath", "openmath2")          # the secondary reading's sources (declared before the context arms' results, Round 15)
 
 
@@ -193,6 +193,8 @@ def load_arm(rt, model, arm, tag, device, d_model):
     reg = rt.find_weights(f"{prefix}_expert_registry", tag)
     if reg is None:
         raise SystemExit(f"no {prefix}_expert_registry_{tag}_epoch_*.pt in {rt.WEIGHTS_DIR}: the arm has not trained")
+    if rt.ARM_SETTINGS.get(arm, {}).get("guide") and rt._checkpoint_has_guidance(reg) is False:          # loading tolerates missing weights: the guide path would stay random
+        raise SystemExit(f"{os.path.basename(reg)} holds no steering weights: it was not trained from the chain-of-thought arm")
     reasoning.vae = None
     if rt._checkpoint_has_vae(reg):
         reasoning.set_vae(rt.ReasoningVAEForStage(d_model, guided=rt._checkpoint_has_guided_vae(reg)).to(device))

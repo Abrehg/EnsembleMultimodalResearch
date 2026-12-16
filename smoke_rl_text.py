@@ -1,16 +1,18 @@
 """
 GPU smoke test of the text-only RL phase (rl_text) before its job (Logs/CHANGELOG_reasoning_to_text.md Round 17). The RL stage has never run on a GPU; the last new stage that was
 submitted on the strength of CPU tests alone (trm3_text) died one minute in on a CPU/GPU mismatch (job 4938228). This runs, on the device the job will use, what the job's first minutes do,
-with the stage gates ENFORCED as in the real run (a missing 'reasoning_text' gate stops here, not in the job), reads only, and writes nothing:
+with the stage gates ENFORCED as in the real run (a missing 'reasoning_text' gate, or 'cot_readout' for R2T_ARCH=cot, stops here, not in the job), reads only, and writes nothing:
 
-  setup     the phase continues from the text arm (R2T_RL_TEXT_FROM=arm, R2T_ARCH), needs no OCR encoder, the block keeps the arm's own form (no VAE for the TRM arm), every parameter is on
-            the device and dense (broadcast_parameters' precondition), the encoders are frozen
-  data      real rows of the RL sets (they must have been built: reasoning_prepare_data.sh), no image among them
-  iteration  the loop of reasoning_rl on a few rows: encode, the block, a sampled generation with its log-probability, the reward, the REINFORCE loss and the anti-collapse term, backward,
-            an optimizer step: rewards in [0, 1], finite loss, gradients reach the decoder, the block, combine and router and no frozen encoder, the decoder's weights change
+  setup     the phase continues from the text arm (R2T_RL_TEXT_FROM=arm, R2T_ARCH), needs no OCR encoder, the block keeps the arm's own form (no VAE for the TRM arm; the fixed loop with
+            steering for the chain of thought), every parameter is on the device and dense (broadcast_parameters' precondition), the encoders are frozen
+  data      real rows of the RL sets (they must have been built: reasoning_prepare_data.sh), no image among them; for the chain of thought also the rows with worked solutions
+  iteration  the loop of reasoning_rl on a few rows: encode, the block, a sampled generation with its log-probability, the reward, the REINFORCE loss and the anti-collapse term, backward
+            (for the chain of thought then the supervised answer + thought rows, by the function the stage itself calls), an optimizer step: rewards in [0, 1], finite loss, gradients reach
+            the decoder, the block, combine and router and no frozen encoder, the decoder's weights change
   report    seconds per iteration and peak GPU memory
 
     sbatch smoke_rl_text.sh                         # R2T_ARCH=trm by default
+    R2T_ARCH=cot sbatch smoke_rl_text.sh            # on the chain of thought
 The last line says ALL CHECKS OK or FAILED: [...]; the exit status is 1 on any failure.
 """
 import argparse
@@ -49,7 +51,8 @@ def run(args):
         raise SystemExit(f"this smoke is for the phase rl_text, not {rt.PHASE}: set R2T_PHASE=rl_text")
     print(f"[smoke] phase {rt.PHASE} | device {device} | architecture {rt.ARCH} | continues from {rt.PHASE_CFG['predecessor']} | selector {rt.SELECTOR} | rl_text_from {rt.RL_TEXT_FROM}", flush=True)
     print("setup", flush=True)
-    check("the phase continues from the text arm, not from the OCR phase", rt.RL_TEXT_FROM == "arm" and rt.PHASE_CFG["predecessor"] in ("trm_text", "trmvae_text"),
+    readout = bool(rt.PHASE_CFG.get("readout"))
+    check("the phase continues from the text arm, not from the OCR phase", rt.RL_TEXT_FROM == "arm" and rt.PHASE_CFG["predecessor"] in ("trm_text", "trmvae_text", "cot_text"),
           f"predecessor {rt.PHASE_CFG['predecessor']}, R2T_RL_TEXT_FROM={rt.RL_TEXT_FROM}")
     check("no OCR or vision encoder is needed", rt.phase_modalities("rl_text") == {"text"}, str(sorted(rt.phase_modalities("rl_text"))))
     gcfg = rt.HYPERPARAMS["global"]
@@ -59,7 +62,12 @@ def run(args):
     expert = model.expert_registry.get_expert("text_output")
     want_vae = bool(rt.PHASE_CFG.get("vae"))
     check("the block has a VAE exactly when the chosen architecture has one", (reasoning.vae is not None) == want_vae, f"vae {reasoning.vae is not None}, architecture {rt.ARCH}")
-    check("the block runs the form of the arm (the ACT loop, no fixed-depth recursion)", reasoning.depth_mode == "act", reasoning.depth_mode)
+    if readout:
+        check("the block runs the form of the arm (the fixed loop of the chain of thought, with context and steering)",
+              reasoning.depth_mode == "fixed" and reasoning.eval_depth == rt.COT_STEPS and reasoning.context_enabled and reasoning.guidance_enabled,
+              f"{reasoning.depth_mode}, {reasoning.eval_depth} steps, context {reasoning.context_enabled}, steering {reasoning.guidance_enabled}")
+    else:
+        check("the block runs the form of the arm (the ACT loop, no fixed-depth recursion)", reasoning.depth_mode == "act", reasoning.depth_mode)
     bad = [n for n, p in model.named_parameters() if p.device.type != torch.device(device).type or p.is_sparse]
     check("every parameter is on the device and dense (broadcast_parameters' precondition)", not bad, ", ".join(bad[:5]))
 
@@ -71,6 +79,16 @@ def run(args):
         rows, why = [], f"{type(e).__name__}: {str(e)[:160]}; build them: R2T_MIX=v3 R2T_PHASE=rl_text sbatch reasoning_prepare_data.sh"
     check("the RL rows exist (built by reasoning_prepare_data.sh)", len(rows) > 0, why)
     check("no row has an image", not any(r.get("image") is not None for r in rows))
+    worked = []
+    if readout and rt.COT_RL_COEF > 0:
+        try:
+            worked = rt.cot_readout_rows()
+            why = f"{len(worked)} rows"
+        except Exception as e:
+            why = f"{type(e).__name__}: {str(e)[:160]}; build them: R2T_MIX=v3 R2T_PHASE=cot_text sbatch reasoning_prepare_data.sh"
+        check("rows with worked solutions exist (they keep the readout alive during RL)", len(worked) > 0, why)
+        if not worked:
+            rows = []
     if not rows:
         print(f"FAILED: {problems}", flush=True)
         return 1
@@ -82,7 +100,8 @@ def run(args):
     frozen = [p for p in model.parameters() if not p.requires_grad]
     before = {n: p.detach().clone() for n, p in expert.named_parameters()}
     rng = random.Random(0)
-    baseline, secs = 0.0, []
+    codec = rt.SpmCodec(max_len=gcfg["max_target_len"])
+    baseline, secs, readout_losses = 0.0, [], []
     all_rewards, grads_ok, frozen_grad, losses = [], {"decoder": True, "block": True, "combine": True, "router": True}, False, []
     model.train()
     for it in range(args.iters):
@@ -109,6 +128,8 @@ def run(args):
         grads_ok["block"] &= grad(reasoning)
         grads_ok["combine"] &= grad(model.combine)
         grads_ok["router"] &= grad(model.router)
+        if worked:          # after the checks above, which are about the RL path itself
+            readout_losses.append(rt.cot_readout_backward(model, codec, device, worked, rng, args.batch, rt.COT_RL_COEF))
         frozen_grad |= any(p.grad is not None for p in frozen)
         opt.step()
         baseline = rl_cfg["baseline_momentum"] * baseline + (1 - rl_cfg["baseline_momentum"]) * float(r_t.mean())
@@ -121,6 +142,9 @@ def run(args):
     for part, ok in grads_ok.items():
         check(f"gradients reach the {part}", ok)
     check("no frozen encoder received a gradient", not frozen_grad)
+    if worked:
+        check("the supervised answer + thought rows give a finite loss", all(l is not None and l == l and l < 1e6 for l in readout_losses),
+              str([None if l is None else round(l, 3) for l in readout_losses]))
     check("the optimizer steps changed the decoder's weights", any(not torch.equal(before[n], p.detach()) for n, p in expert.named_parameters() if p.requires_grad))
 
     print("report", flush=True)

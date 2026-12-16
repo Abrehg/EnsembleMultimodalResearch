@@ -93,6 +93,10 @@ PHASES_V3 = {
     "trm3_text": {"folder": "text", "tiers": ("base",), "sources": TEXT_BASE, "predecessor": None, "stages": ("train",), "replay": (), "vae": False, "kind": "folder", "recursion": "v2", "context": "tokens"},
     "trm3p_text": {"folder": "text", "tiers": ("base",), "sources": TEXT_BASE, "predecessor": None, "stages": ("train",), "replay": (), "vae": False, "kind": "folder", "recursion": "v2", "context": "tokens",
                    "depth": ((1, 1), 1)},                      # (the range a training call draws its depth from, the evaluation depth): one step, always
+    # the READABLE, STEERABLE chain of thought (Logs/REASONING_COT_DESIGN.md, 2026-12-07): the block runs a fixed number of steps with the question's tokens as context; the text decoder
+    # reads every step but the last as a short thought (the headline of a chunk of the worked solution) and the last as the answer; a thought can be steered by a guide text.
+    "cot_text": {"folder": "text", "tiers": ("base",), "sources": TEXT_BASE, "predecessor": None, "stages": ("train",), "replay": (), "vae": False, "kind": "folder", "recursion": "v2",
+                 "context": "tokens", "readout": True},
     "ocr_reason": {"folder": "ocr", "tiers": ("base",), "sources": OCR_SOURCES_V2, "predecessor": "ARCH", "stages": ("train",), "replay": ("trm_text",), "vae": "ARCH", "kind": "folder", "needs_aligned": True},
     "rl_text": {"folder": "rl_text", "tiers": ("base", "extra"), "sources": RL_TEXT_SOURCES, "predecessor": "ocr_reason", "stages": ("train",),
                 "replay": ("trm_text", "ocr_reason"), "vae": "ARCH", "kind": "rl_text"},
@@ -118,7 +122,7 @@ def data_layer(mix):
     return MIX_V2 if mix in (MIX_V2, MIX_V3) else mix
 
 
-ARCHS = {"trm": "trm_text", "trmvae": "trmvae_text"}        # R2T_ARCH: the text phase whose weights the later phases continue from
+ARCHS = {"trm": "trm_text", "trmvae": "trmvae_text", "cot": "cot_text"}        # R2T_ARCH: the text phase whose weights the later phases continue from
 
 
 def parse_arch(raw):
@@ -126,7 +130,7 @@ def parse_arch(raw):
     if not text:
         return None
     if text not in ARCHS:
-        raise ValueError(f"R2T_ARCH={raw!r}: expected one of {sorted(ARCHS)} (the architecture the later phases continue from: trm = TRM only, trmvae = TRM + guided VAE)")
+        raise ValueError(f"R2T_ARCH={raw!r}: expected one of {sorted(ARCHS)} (the architecture the later phases continue from: trm = TRM only, trmvae = TRM + guided VAE, cot = the readable, steerable chain of thought)")
     return text
 
 
@@ -1296,13 +1300,18 @@ def reasoning_phases(mix=None, arch=None, rl_text_from=None):
             pred = c["predecessor"] if c["predecessor"] != "ARCH" else text_phase
             vae = c["vae"]
             if vae == "ARCH":
-                vae = {"trm": False, "trmvae": "guided"}.get(arch, False)
+                vae = {"trm": False, "trmvae": "guided", "cot": False}.get(arch, False)
             replay = tuple(c["replay"])
             if p == "rl_text" and rl_text_from == "arm":               # text-only RL without the OCR path: continue from the text arm, replay text rows only
                 pred, replay = text_phase, tuple(r for r in replay if r != "ocr_reason")
+            shape = c
+            if arch == "cot" and (c["predecessor"] == "ARCH" or c["vae"] == "ARCH"):          # the phases after the arms run the chosen block: the readable chain of thought keeps its settings
+                shape = dict(c, recursion=PHASES_V3["cot_text"]["recursion"], context=PHASES_V3["cot_text"]["context"], readout=True)
+                replay = tuple("cot_text" if r == "trm_text" else r for r in replay)
             out[p] = {"sources": list(c["sources"]), "data_phase": c["folder"], "vae": vae, "predecessor": pred, "stages": tuple(c["stages"]), "replay": replay,
                       "kind": phase_kind(c, p), "needs_arch": c["predecessor"] == "ARCH" or c["vae"] == "ARCH", "ready": c.get("ready", True),
-                      "needs_aligned": c.get("needs_aligned", False), "reasoning": c.get("reasoning", True), "recursion": c.get("recursion"), "context": c.get("context"), "depth": c.get("depth")}
+                      "needs_aligned": c.get("needs_aligned", False), "reasoning": c.get("reasoning", True), "recursion": shape.get("recursion"), "context": shape.get("context"), "depth": c.get("depth"),
+                      "readout": bool(shape.get("readout", False))}
         return out
     vae = {"trm_text": False, "trm_ocr": False, "vae_text": True, "vae_image": True, "rl": True}
     return {p: {"sources": list(c["sources"]), "data_phase": c["folder"], "vae": vae[p], "predecessor": c["predecessor"], "stages": tuple(c["stages"]),

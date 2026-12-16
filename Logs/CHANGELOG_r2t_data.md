@@ -52,3 +52,7 @@ Request: "the reasoning dataset finished with the following job number. Can you 
 
 ## Round 5 -- the text-only RL phase can continue from the text arm (2026-11-30; `r2t_data.py`, `reasoning_phases` only)
 `reasoning_phases(mix, arch, rl_text_from=None)` and `parse_rl_text_from`: with `rl_text_from == "arm"` (the environment variable `R2T_RL_TEXT_FROM=arm` of `reasoning_to_text.py`) the v3 phase `rl_text` takes the text phase of the chosen architecture as its predecessor and drops `ocr_reason` from its replay; every other phase and the default (`ocr_reason`, the chain of Round 10 of `CHANGELOG_reasoning_to_text.md`) are unchanged. No data, builder, marker or split changed. Tests in `test_r2t_data.py::test_phase_tables`. See `CHANGELOG_reasoning_to_text.md` Round 17. Backup: session scratchpad `r2t_data.py.before_rlfrom`.
+
+
+## Round 6 -- the phase `cot_text` and the architecture `cot` (2026-12-07; `r2t_data.py`, the phase table only)
+`PHASES_V3` gains `cot_text` (folder, tiers, sources of `trm_text`, so no new data is built; stages `("train",)`, `"recursion": "v2"`, `"context": "tokens"`, `"readout": True`); `ARCHS["cot"]`; `reasoning_phases` returns a `readout` key (False for every other phase), and with `arch == "cot"` the phases that continue from the chosen architecture inherit recursion, context and readout and replay `cot_text` instead of `trm_text`. No data, builder, marker, split or licence choice changed. Details: `CHANGELOG_reasoning_to_text.md` Round 19.

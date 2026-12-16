@@ -16,7 +16,8 @@
 # device) and runs two REINFORCE iterations on real RL rows (reward, log-probability, loss, backward, optimizer step). It writes nothing; one GPU, a few minutes; no credentials.
 #
 #   sbatch smoke_rl_text.sh                 # architecture trm (R2T_ARCH=trm), from the text arm, no OCR
-# Read the last line of its .out file; only when it says ALL CHECKS OK submit the stage:   SUBMIT=1 ./reasoning_text_arms.sh rl_text
+#   R2T_ARCH=cot sbatch smoke_rl_text.sh    # on the chain of thought (its gate cot_readout must have passed); also runs the supervised thought rows RL keeps
+# Read the last line of its .out file; only when it says ALL CHECKS OK submit the stage:   SUBMIT=1 ./reasoning_text_arms.sh rl_text   (with the same R2T_ARCH)
 # It needs the RL text sets built first (R2T_MIX=v3 R2T_PHASE=rl_text sbatch reasoning_prepare_data.sh) and says so if they are not.
 # >>> secrets (load_secrets.sh)
 # Credentials, the job-notification address and the cluster paths come from secrets.env (untracked; copy secrets.env.example). Submit from the project folder.

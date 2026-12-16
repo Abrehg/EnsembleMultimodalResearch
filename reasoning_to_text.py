@@ -380,13 +380,44 @@ if DEEP_SUP_COEF < 0:
 
 # The depth-trained arms by the name the evaluation scripts use (Round 15): trm2 = fixed-depth recursion; trm3 = the same plus the question's tokens as context for the block; trm3p = that
 # with one step only (the ablation: the tokens without recursion). `depth`: None = the variables above, else (train range, evaluation depth).
-ARM_SETTINGS = {"trm2": {"context": False, "depth": None}, "trm3": {"context": True, "depth": None}, "trm3p": {"context": True, "depth": ((1, 1), 1)}}
+ARM_SETTINGS = {"trm2": {"context": False, "depth": None}, "trm3": {"context": True, "depth": None}, "trm3p": {"context": True, "depth": ((1, 1), 1)},
+                "cot": {"context": True, "depth": "cot", "guide": True},
+                "cot_rl": {"context": True, "depth": "cot", "guide": True}}          # the same block after the text-only RL stage (weights reasoning_rl_text_*)
 
 
-def apply_recursion(reasoning_expert, on, context=False, depth=None):
+# The readable, steerable chain of thought (phase cot_text, arm "cot"; Logs/REASONING_COT_DESIGN.md). K = R2T_COT_STEPS steps: the decoder reads steps 1..K-1 as short thoughts (the
+# headline of a chunk of the worked solution, at most R2T_COT_THOUGHT_TOKENS tokens) and step K as the answer; R2T_COT_THOUGHT_COEF weighs the thought loss; on R2T_COT_GUIDE_PROB of the
+# rows some thought steps are guided by their own headline; on R2T_COT_COUNTER_PROB of the rows a second pass guides one step with ANOTHER row's headline and trains it to say that one
+# (a row's own headline can be written from the question alone, so only the second pass makes the block depend on a guide); R2T_COT_RL_COEF weighs the supervised readout batches inside RL.
+def _cot_number(name, default, cast, ok, expected):
+    raw = os.environ.get(name)
+    try:
+        value = cast(raw) if raw not in (None, "") else default
+    except ValueError:
+        raise ValueError(f"{name}={raw!r}: expected {expected}")
+    if not ok(value):
+        raise ValueError(f"{name}={raw!r}: expected {expected}")
+    return value
+
+
+COT_STEPS = _cot_number("R2T_COT_STEPS", 4, int, lambda v: v >= 2, "an integer of at least 2 (thought steps plus the answer step)")
+COT_THOUGHT_TOKENS = _cot_number("R2T_COT_THOUGHT_TOKENS", 48, int, lambda v: v >= 8, "an integer of at least 8")
+COT_THOUGHT_COEF = _cot_number("R2T_COT_THOUGHT_COEF", 1.0, float, lambda v: v >= 0, "a number, 0 or more")
+COT_GUIDE_PROB = _cot_number("R2T_COT_GUIDE_PROB", 0.5, float, lambda v: 0 <= v <= 1, "a probability between 0 and 1")
+COT_COUNTER_PROB = _cot_number("R2T_COT_COUNTER_PROB", 0.5, float, lambda v: 0 <= v <= 1, "a probability between 0 and 1")
+COT_RL_COEF = _cot_number("R2T_COT_RL_COEF", 1.0, float, lambda v: v >= 0, "a number, 0 or more")
+
+
+def cot_depth():
+    return (COT_STEPS, COT_STEPS), COT_STEPS
+
+
+def apply_recursion(reasoning_expert, on, context=False, depth=None, guide=False):
     """on=True: the fixed-depth recursion of the trm2/trm3 arms (depths and evaluation depth from the variables above, or `depth` = (train range, evaluation depth)); on=False: the original ACT
     loop. `context`: the block also reads the question's token-level features (the routed state carries them as `context_tokens`, see encode_to_state). A model holds one arm's weights at
     a time, so the evaluation scripts call this with every arm they load."""
+    if depth == "cot":
+        depth = cot_depth()
     if on:
         reasoning_expert.configure_recursion(*(depth if depth else (TRM_DEPTH, TRM_EVAL_DEPTH)))
     else:
@@ -395,12 +426,16 @@ def apply_recursion(reasoning_expert, on, context=False, depth=None):
         reasoning_expert.configure_context(require=True)
     else:
         reasoning_expert.disable_context()
+    if on and guide:
+        reasoning_expert.configure_guidance()
+    else:
+        reasoning_expert.disable_guidance()
 
 
 def apply_arm(reasoning_expert, arm):
     """The settings of an evaluation arm by name (cb, dec, trm and trmvae keep the original ACT loop and no context)."""
     cfg = ARM_SETTINGS.get(arm)
-    apply_recursion(reasoning_expert, cfg is not None, bool(cfg and cfg["context"]), cfg["depth"] if cfg else None)
+    apply_recursion(reasoning_expert, cfg is not None, bool(cfg and cfg["context"]), cfg["depth"] if cfg else None, bool(cfg and cfg.get("guide")))
 
 
 def phase_prefix(phase):
@@ -2472,6 +2507,16 @@ def _checkpoint_has_vae(path):
     return any(".vae." in k for k in state_dict)
 
 
+def _checkpoint_has_guidance(path):
+    """Whether an expert_registry checkpoint holds the steering weights of the chain of thought; None when the file cannot be read. Loading tolerates missing weights, so a checkpoint
+    without them would load silently and leave the guide path random."""
+    try:
+        state_dict = torch.load(path, map_location="cpu")["state_dict"]
+    except Exception:
+        return None
+    return any(".guide_proj." in k for k in state_dict)
+
+
 def warm_start_model(model, device, phase, d_model):
     """Load the starting weights of `phase`: the first phase from R2T_INIT_PREFIX (text_output, combine, router of a text_to_text run,
     for example t2t_stage2_long_l1; none = from scratch), every later phase from its predecessor's finished checkpoint (the whole
@@ -2503,6 +2548,8 @@ def warm_start_model(model, device, phase, d_model):
             return
         raise RuntimeError(f"phase {phase} continues from {pp}_* in {WEIGHTS_DIR}, but no {pp}_expert_registry checkpoint exists: "
                            f"run R2T_PHASE={pred} first (R2T_COLD_START=1 starts from scratch anyway)")
+    if pred == "cot_text":                           # the readable chain of thought has its own gate: the trace is readable, steerable and the accuracy is not given up
+        stage_gates.require("cot_readout", [registry_path], how_to_run="sbatch eval_cot.sh (Logs/REASONING_COT_DESIGN.md)")
     if pred in ("trm_text", "trmvae_text"):          # v3: the phases after the arms continue from the architecture the matched evaluation chose
         stage_gates.require("reasoning_text", [registry_path], how_to_run="sbatch eval_reasoning_text.sh (the matched evaluation of the two arms; its record names the chosen architecture)")
     if _checkpoint_has_vae(registry_path):
@@ -2590,8 +2637,10 @@ def build_model(device, d_model, half_precision, phase=None):
         model.encoder_registry.remove_encoder("vision")
         model.encoder_registry.add_encoder("vision", _frozen(raw_vision, half_precision, device))
     else:
-        for p in model.encoder_registry.get_encoder("vision").parameters():
-            p.requires_grad_(False)      # not used in this phase
+        # not used in this phase, and frozen like the others all the same: no gradient, and never in training mode
+        unused = model.encoder_registry.get_encoder("vision")
+        model.encoder_registry.remove_encoder("vision")
+        model.encoder_registry.add_encoder("vision", _frozen(unused, half_precision, device))
 
     # ---- Frozen OCR encoder (enc_pre.py's ocr_train stage), phases with OCR rows or OCR replay ---- #
     if "ocr" in mods:
@@ -2613,7 +2662,9 @@ def build_model(device, d_model, half_precision, phase=None):
 
     model.expert_registry.set_pipeline(text_encoder=frozen_text, combiner=model.combine, router=model.router)
     model = model.to(device)
-    apply_recursion(model.expert_registry.get_expert("reasoning"), PHASES[phase].get("recursion") == "v2", PHASES[phase].get("context") == "tokens", PHASES[phase].get("depth"))
+    readout = bool(PHASES[phase].get("readout"))
+    apply_recursion(model.expert_registry.get_expert("reasoning"), PHASES[phase].get("recursion") == "v2", PHASES[phase].get("context") == "tokens",
+                    "cot" if readout else PHASES[phase].get("depth"), guide=readout)
     # only the depth-trained phases (trm2_text, trm3_text, trm3p_text); every other phase keeps the ACT loop
     model = model.to(device)          # again: whatever the settings above added (the context path) must be where the rest of the model is
     return model
@@ -2723,6 +2774,243 @@ def deep_supervision_loss(text_expert, step_states, final_state, target_text, co
         total = total + k * ce
         norm += k
     return total / norm
+
+
+def headline(chunk, max_tokens, sp):
+    """(token ids, complete) of a chunk's headline: its first sentence, cut at a clause or a word boundary to at most max_tokens - 2 ids. complete=False when it was cut: such a target
+    has no end-of-sentence token, so the decoder is never taught to stop in the middle of a thought."""
+    limit = max(1, max_tokens - 2)
+    first = re.split(r"(?<=[.!?])\s+|\n+", (chunk or "").strip(), maxsplit=1)[0].strip()
+    ids = sp.encode_as_ids(first) if first else []
+    if len(ids) <= limit:
+        return ids, True
+    clause = re.split(r"(?<=[,;:])\s+", first, maxsplit=1)[0]
+    clause_ids = sp.encode_as_ids(clause)
+    if clause_ids and len(clause_ids) <= limit:
+        return clause_ids, False
+    words = first.split()
+    while len(words) > 1 and len(sp.encode_as_ids(" ".join(words))) > limit:
+        words = words[:max(1, min(len(words) - 1, int(len(words) * 0.85)))]
+    return sp.encode_as_ids(" ".join(words))[:limit], False
+
+
+def thought_chunks(text, k):
+    """The worked solution cut at sentence or line ends into exactly k contiguous chunks of about equal length (fewer only when there are fewer than k sentences). Unlike split_segments,
+    which can return fewer chunks than asked even with enough sentences, so that a thought would silently repeat."""
+    parts = [x.strip() for x in re.split(r"(?<=[.!?:;])\s+|\n+", text or "") if x and x.strip()]
+    if len(parts) <= k:
+        return parts
+    out, i, left_len = [], 0, sum(len(x) for x in parts)
+    for left in range(k, 1, -1):
+        target, got, j = left_len / left, 0, i
+        while j < len(parts) - (left - 1):                      # take at least one sentence and leave at least one for every later chunk
+            got += len(parts[j])
+            j += 1
+            if got >= target:
+                break
+        out.append(" ".join(parts[i:j]))
+        i, left_len = j, left_len - got
+    out.append(" ".join(parts[i:]))
+    return out
+
+
+def thought_targets(row, n, sp, max_tokens=None):
+    """The targets of the n thought steps of a row, [(ids, complete, text)], or [] when the row has no worked solution. Fewer chunks than steps: the last headline repeats."""
+    if n < 1 or not row.get("trajectory"):
+        return []
+    out = []
+    for chunk in thought_chunks(row_trajectory(row)[0], n):
+        ids, complete = headline(chunk, max_tokens or COT_THOUGHT_TOKENS, sp)
+        if ids:
+            out.append((ids, complete, sp.decode_ids(ids)))
+    if not out:
+        return []
+    return (out + [out[-1]] * n)[:n]
+
+
+def thought_loss(text_expert, step_states, thoughts, final_state, device, label_smoothing=0.0):
+    """Mean over the thought steps of the decoder's cross-entropy writing headline k from the state after step k (steps 1..K-1; step K is the answer, supervised by the task loss)."""
+    if step_states is None or len(step_states) != len(thoughts) + 1:
+        raise RuntimeError(f"the readout needs the state of each of the {len(thoughts) + 1} steps; got {None if step_states is None else len(step_states)} (keep_step_states and the fixed depth R2T_COT_STEPS)")
+    memory = getattr(final_state, "token_memory", None)
+    total = 0.0
+    for target, h in zip(thoughts, step_states[:-1]):
+        total = total + headline_loss(text_expert, h, target, memory, device, label_smoothing)
+    return total / len(thoughts)
+
+
+def headline_loss(text_expert, h, target, memory, device, label_smoothing=0.0):
+    """The decoder's cross-entropy writing one headline `target` = (ids, complete, text) from the state `h`."""
+    ids, complete, _ = target
+    if memory is not None:
+        h.token_memory = memory
+    tgt = torch.tensor([[BOS_ID] + list(ids) + ([EOS_ID] if complete else [])], dtype=torch.long, device=device)
+    logits, _ = teacher_forced_forward(text_expert, h, tgt[:, :-1])
+    return F.cross_entropy(logits.reshape(-1, logits.size(-1)), tgt[:, 1:].reshape(-1), ignore_index=PAD_ID, label_smoothing=label_smoothing)
+
+
+@torch.no_grad()
+def guide_features(model, text):
+    """[1, T, D]: the frozen text encoder's token features of a guide text; the reasoning block projects them itself."""
+    return model.encoder_registry.get_encoder("text")(text).float()
+
+
+def training_guides(model, thoughts, rng):
+    """The guides of one training row: with probability R2T_COT_GUIDE_PROB the row is guided, each thought step then by its own headline with probability 0.5; None = no guide. The answer
+    step is never guided."""
+    if not thoughts or rng.random() >= COT_GUIDE_PROB:
+        return None
+    return [guide_features(model, t[2]) if rng.random() < 0.5 else None for t in thoughts] + [None]
+
+
+class StepGuard:
+    """The chain-of-thought run's protection against a non-finite update: one optimizer step on a nan gradient poisons every weight it touches (a local fit run lost its weights this way).
+    ok() says whether to take the step; after `limit` refusals in a row the run stops."""
+    def __init__(self, limit=20):
+        self.limit, self.in_a_row, self.skipped = limit, 0, 0
+
+    def ok(self, params, where, report=True):
+        largest = [p.grad.detach().abs().max() for p in params if p.grad is not None]
+        if not largest or bool(torch.isfinite(torch.stack(largest)).all()):
+            self.in_a_row = 0
+            return True
+        self.in_a_row += 1
+        self.skipped += 1
+        if report:
+            print(f"[reasoning] SKIPPED the optimizer step at {where}: a gradient is not finite ({self.skipped} skipped in this run)", flush=True)
+        if self.in_a_row >= self.limit:
+            raise RuntimeError(f"{self.limit} optimizer steps in a row had non-finite gradients; stopping (the checkpoints on disk are from before)")
+        return False
+
+
+def counter_guide(rows, rng, avoid, sp):
+    """A headline of another row, (ids, complete, text), whose text is not `avoid`; None when a few draws find none."""
+    for _ in range(8):
+        other = rows[rng.randrange(len(rows))]
+        if other.get("image") is not None:
+            continue
+        targets = thought_targets(other, COT_STEPS - 1, sp)
+        if targets:
+            drawn = targets[rng.randrange(len(targets))]
+            if drawn[2] != avoid:
+                return drawn
+    return None
+
+
+def counter_guide_loss(model, text_expert, routed, thoughts, rows, rng, sp, device, label_smoothing=0.0):
+    """What makes the trace steerable: one thought step is guided by a headline that is NOT this row's and has to write that headline. `routed` is the state BEFORE the reasoning block.
+    This is a second pass of the block and overwrites its step states: call it after the row's own readout has been scored. None when no other headline was found."""
+    step = rng.randrange(len(thoughts))
+    drawn = counter_guide(rows, rng, thoughts[step][2], sp)
+    if drawn is None:
+        return None
+    block = model.expert_registry.get_expert("reasoning")
+    block.set_step_guides([None] * step + [guide_features(model, drawn[2])])
+    block.keep_step_states = True
+    refined = _apply_reasoning(block, routed)
+    return headline_loss(text_expert, block.last_step_states[step], drawn, getattr(refined, "token_memory", None), device, label_smoothing)
+
+
+@torch.no_grad()
+def decode_state(text_expert, state, max_len):
+    gen, _ = text_expert.forward(state, max_length=max_len, top_k=1)
+    return gen[0] if gen else ""
+
+
+def cot_readout_rows():
+    """The supervised rows with which RL keeps the readout alive: the text training rows that have a worked solution."""
+    return [r for r in load_rows("v2:cot_text:train") if r.get("trajectory") and r.get("image") is None]
+
+
+def cot_readout_backward(model, codec, device, rows, rng, batch, weight):
+    """Answer + thought loss on `batch` of those rows, backpropagated ROW BY ROW (one row's graph at a time on the GPU), each scaled by weight / batch. For the RL stage, whose reward sees
+    the answer only: without these the thoughts would drift into text that means nothing. Returns the mean unscaled loss, or None when no row had a headline."""
+    block = model.expert_registry.get_expert("reasoning")
+    expert = model.expert_registry.get_expert("text_output")
+    losses = []
+    for _ in range(batch):
+        row = rows[rng.randrange(len(rows))]
+        thoughts = thought_targets(row, COT_STEPS - 1, codec.sp)
+        if not thoughts:
+            continue
+        route_vec, routed = encode_to_state(model, row["input"], None)
+        guides = training_guides(model, thoughts, rng)
+        if guides:
+            block.set_step_guides(guides)
+        block.keep_step_states = True
+        state = _apply_reasoning(block, routed)
+        answer_loss, _ = compute_task_loss(model, model.expert_registry, state, route_vec, row["target"], codec, device, HYPERPARAMS["reward"], 0.0, True)
+        term = answer_loss + COT_THOUGHT_COEF * thought_loss(expert, block.last_step_states, thoughts, state, device)
+        if rng.random() < COT_COUNTER_PROB:
+            counter = counter_guide_loss(model, expert, routed, thoughts, rows, rng, codec.sp, device)
+            if counter is not None:
+                term = term + COT_THOUGHT_COEF * counter
+        (term * (weight / batch)).backward()
+        losses.append(float(term.detach()))
+    return sum(losses) / len(losses) if losses else None
+
+
+@torch.no_grad()
+def validate_readout(model, codec, device, val_rows, sample_size=64):
+    """How readable the thoughts are, on validation rows with a worked solution, unguided: the teacher-forced thought cross-entropy; the ROUGE-L of each decoded thought with its own
+    headline and with another row's headline of the same step; and, over consecutive steps whose targets differ, the share whose decodes differ. Returns None without such rows."""
+    block = model.expert_registry.get_expert("reasoning")
+    expert = model.expert_registry.get_expert("text_output")
+    pool = [r for r in val_rows if r.get("trajectory") and not r.get("text_replay") and r.get("image") is None]
+    rows = sample_rows(pool, min(sample_size, len(pool)), seed=0) if pool else []
+    keep, block.keep_step_states = block.keep_step_states, True
+    was_training = model.training
+    model.eval()
+    ce, done = [], []
+    sp = codec.sp
+    for r in rows:
+        thoughts = thought_targets(r, COT_STEPS - 1, sp)
+        if not thoughts:
+            continue
+        _, state = _reasoned_state(model, r["input"], None, True)
+        states = list(block.last_step_states)
+        ce.append(float(thought_loss(expert, states, thoughts, state, device)))
+        texts = [decode_state(expert, h, COT_THOUGHT_TOKENS) for h in states[:-1]]
+        done.append((r, thoughts, texts, decode_state(expert, state, HYPERPARAMS["global"]["max_target_len"])))
+    followed = []                                   # step 1 told another row's headline: does it read closer to that than to its own?
+    for i, (r, thoughts, _, _) in enumerate(done):
+        injected = done[(i + 1) % len(done)][1][0][2]
+        if injected == thoughts[0][2]:
+            continue
+        block.set_step_guides([guide_features(model, injected)])
+        _reasoned_state(model, r["input"], None, True)
+        said = decode_state(expert, block.last_step_states[0], COT_THOUGHT_TOKENS)
+        followed.append(rouge_l_f1(said, injected) > rouge_l_f1(said, thoughts[0][2]))
+    block.keep_step_states = keep
+    model.train(was_training)
+    if not done:
+        return None
+    own, other, differ, pairs = [], [], 0, 0
+    for i, (_, thoughts, texts, _) in enumerate(done):
+        another = done[(i + 1) % len(done)][1]
+        for k, text in enumerate(texts):
+            own.append(rouge_l_f1(text, thoughts[k][2]))
+            other.append(rouge_l_f1(text, another[k][2]))
+        for k in range(len(texts) - 1):
+            if thoughts[k][2] != thoughts[k + 1][2]:
+                pairs += 1
+                differ += texts[k] != texts[k + 1]
+    r, _, texts, answer = done[0]
+    sample = " | ".join(f"step {k + 1}: {display_text(t)[:90]!r}" for k, t in enumerate(texts))
+    mean = lambda v: sum(v) / len(v)
+    return {"thought_ce": mean(ce), "rouge_own": mean(own), "rouge_other": mean(other), "margin": mean(own) - mean(other), "distinct": (differ / pairs) if pairs else None, "rows": len(done),
+            "followed": mean(followed) if followed else None,
+            "sample": f"{display_text(r['input'])[:110]!r} -> {sample} | answer: {display_text(answer)[:60]!r}"}
+
+
+def readout_line(info):
+    if info is None:
+        return " readout: no validation row has a worked solution"
+    distinct = "n/a" if info["distinct"] is None else f"{info['distinct']:.2f}"
+    followed = "n/a" if info.get("followed") is None else f"{info['followed']:.2f}"
+    return (f" thought_ce={info['thought_ce']:.4f} readout rouge own={info['rouge_own']:.3f} other={info['rouge_other']:.3f} margin={info['margin']:+.3f} distinct_steps={distinct} "
+            f"guide_followed={followed} (n={info['rows']})"
+            + f"\n    [trace] {info['sample']}")
 
 
 def selection_loss(model, route_vec, needs_reasoning):
@@ -3262,9 +3550,16 @@ def train(device, vae_enabled, rank=0, world_size=1):
 
     optimizer = _build_optimizer(model, reasoning_expert, hp, vae_enabled)
     recursion_v2 = PHASE_CFG.get("recursion") == "v2"
-    deep_sup = bool(recursion_v2 and DEEP_SUP_COEF > 0)
-    reasoning_expert.keep_step_states = deep_sup                          # the module keeps the state after every step only when the loop will supervise them
-    if main and recursion_v2:
+    readout = bool(PHASE_CFG.get("readout"))                               # the readable chain of thought: per-step thought targets instead of deep supervision on the answer
+    deep_sup = bool(recursion_v2 and DEEP_SUP_COEF > 0 and not readout)
+    reasoning_expert.keep_step_states = deep_sup or readout               # the module keeps the state after every step only when the loop will supervise them
+    n_evals = 0
+    if main and readout:
+        print(f"[reasoning] CHAIN OF THOUGHT (Logs/REASONING_COT_DESIGN.md): {COT_STEPS} steps per row; the decoder reads steps 1-{COT_STEPS - 1} as thoughts (the headline of each chunk of "
+              f"the worked solution, at most {COT_THOUGHT_TOKENS} tokens, weight {COT_THOUGHT_COEF}) and step {COT_STEPS} as the answer; {COT_GUIDE_PROB:.0%} of rows get guides on some thought "
+              f"steps, and on {COT_COUNTER_PROB:.0%} of rows a second pass tells one step another row's headline and trains it to say it; the block reads the question's tokens as context. Deep supervision on the answer and the whole-solution terms are off. Checkpoints are chosen on "
+              f"answer CE + {COT_THOUGHT_COEF} x thought CE.", flush=True)
+    if main and recursion_v2 and not readout:
         ds_note = (f"weight {DEEP_SUP_COEF} on the answer cross-entropy after every step before the last (not on replay rows)" if deep_sup else "off")
         (lo_, hi_), ev_ = PHASE_CFG.get("depth") or (TRM_DEPTH, TRM_EVAL_DEPTH)
         ctx_note = ("; the block ALSO reads the question's token-level features (the combine encoder's pre-pooling output) as context at every step, the decoder never does"
@@ -3339,6 +3634,8 @@ def train(device, vae_enabled, rank=0, world_size=1):
     max_traj_len = gcfg["max_trajectory_len"]
 
     traj_dec_coef, traj_dec_prob = coefs["trajectory_decoder_coef"], coefs["trajectory_decoder_prob"]
+    if readout:
+        traj_dec_coef = 0.0          # the chain of thought supervises each step instead of one whole-solution write from the last state (also not computed for the validation report)
     traj_dec_cap = gcfg["max_trajectory_target_len"]
     if main and traj_dec_coef > 0:
         print(f"[reasoning] the decoder also writes the worked solutions: coefficient {traj_dec_coef}, on {traj_dec_prob:.0%} of the eligible rows, "
@@ -3355,6 +3652,7 @@ def train(device, vae_enabled, rank=0, world_size=1):
         return f" traj_ce={ce_traj:.4f} (n={n_traj})" if ce_traj is not None else " traj_ce=n/a (no validation row has a usable trajectory)"
 
     model.train()
+    step_guard = StepGuard() if readout else None
     for epoch in range(start_epoch, epochs):
         if text_pools:
             train_rows = base_train_rows + t2t_replay.rows_for_epoch(text_pools, text_total, epoch)
@@ -3378,7 +3676,13 @@ def train(device, vae_enabled, rank=0, world_size=1):
             image_tensor = _row_image_tensor(row, image_size, device)
 
             route_vec, state = encode_to_state(model, row["input"], image_tensor)
+            routed = state                          # before the reasoning block: the counter-guided pass of the chain of thought starts here
+            thoughts = thought_targets(row, COT_STEPS - 1, codec.sp) if (readout and needs_reasoning and not is_text_replay) else []
             if needs_reasoning:
+                if thoughts:
+                    guides = training_guides(model, thoughts, rng)
+                    if guides:
+                        reasoning_expert.set_step_guides(guides)
                 if guided_vae and not is_text_replay and row.get("trajectory"):
                     reasoning_expert.set_guide(segment_features(model, row_trajectory(row)[0], reasoning_expert.max_steps))
                 state = _apply_reasoning(reasoning_expert, state)
@@ -3388,6 +3692,17 @@ def train(device, vae_enabled, rank=0, world_size=1):
                                                     row["target"], codec.for_row(row), device, coefs,
                                                     hp["label_smoothing"], needs_reasoning)
 
+            # chain of thought: the state after step k must let the decoder write thought k (the states are read here, before any later call of the block overwrites them)
+            thought_ce = None
+            if thoughts:
+                t_loss = thought_loss(text_output, reasoning_expert.last_step_states, thoughts, state, device, hp["label_smoothing"])
+                supervised_loss = supervised_loss + COT_THOUGHT_COEF * t_loss
+                thought_ce = float(t_loss)
+                if rng.random() < COT_COUNTER_PROB:
+                    counter = counter_guide_loss(model, text_output, routed, thoughts, train_rows, rng, codec.sp, device, hp["label_smoothing"])
+                    if counter is not None:
+                        supervised_loss = supervised_loss + COT_THOUGHT_COEF * counter
+
             # recursion v2: the decoder must also read the state after every step before the last (the last one is what compute_task_loss just supervised)
             if deep_sup and needs_reasoning and not is_text_replay:
                 ds_loss = deep_supervision_loss(text_output, reasoning_expert.last_step_states, state, row["target"], codec.for_row(row), device, hp["label_smoothing"])
@@ -3395,7 +3710,7 @@ def train(device, vae_enabled, rank=0, world_size=1):
                     supervised_loss = supervised_loss + DEEP_SUP_COEF * ds_loss
 
             # the control (dec_text) keeps the decoder's worked-solution term, which teaches the DECODER, and drops the imitation of the trajectory, which is the reasoning module's own loss
-            traj_text, traj_answer = row_trajectory(row) if ((needs_reasoning or is_control()) and row.get("trajectory")) else ("", "")
+            traj_text, traj_answer = row_trajectory(row) if ((needs_reasoning or is_control()) and row.get("trajectory") and not readout) else ("", "")
             if traj_text and needs_reasoning:
                 traj_loss = trajectory_imitation_loss(
                     model, state, traj_text, traj_answer,
@@ -3465,8 +3780,9 @@ def train(device, vae_enabled, rank=0, world_size=1):
                 koleo_val = koleo_loss(koleo_states)
                 (coefs["koleo_coef"] * koleo_val).backward()
 
-                sync_gradients(model.parameters(), world_size)
-                optimizer.step()
+                sync_gradients(model.parameters(), world_size)                  # after this every rank holds the same gradients, so all decide alike
+                if step_guard is None or step_guard.ok(model.parameters(), f"epoch {epoch} row {i}", main):
+                    optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad()
                 accum = 0
@@ -3476,23 +3792,31 @@ def train(device, vae_enabled, rank=0, world_size=1):
                 if main and global_step % 50 == 0:
                     print(f"  e{epoch} row{i} step{global_step} "
                           f"source={row['source']} ce={ce:.4f} koleo={koleo_val.item():.4f} "
-                          f"lr={scheduler.get_last_lr()[0]:.2e}")
+                          + (f"thought_ce={thought_ce:.4f} " if thought_ce is not None else "")
+                          + f"lr={scheduler.get_last_lr()[0]:.2e}")
                     wandb_log({"train/ce_loss": ce, "train/lr": scheduler.get_last_lr()[0],
                               "epoch": epoch, "row": i})
 
                 if main and global_step % eval_every == 0:
                     val = validate(model, codec, device, val_rows, coefs, val_sample, image_size)
-                    best_val = min(best_val, val)
+                    info = validate_readout(model, codec, device, val_rows) if readout else None
+                    select = val + (COT_THOUGHT_COEF * info["thought_ce"] if info else 0.0)
+                    best_val = min(best_val, select)
                     rewards = evaluate_rewards(model, val_rows, sample_size=200,
                                                seed=global_step, image_size=image_size,
                                                device=device)
                     print(f"  [val] step {global_step}: val_loss={val:.4f} "
                           f"(best={best_val:.4f}) rewards="
-                          f"{ {k: round(v, 3) for k, v in rewards.items()} }" + trajectory_val_note())
+                          f"{ {k: round(v, 3) for k, v in rewards.items()} }" + trajectory_val_note() + (readout_line(info) if readout else ""))
+                    n_evals += 1
+                    if readout and info and n_evals >= 3 and info["margin"] < 0.01:
+                        print(f"  [warn] evaluation {n_evals}: the decoded thoughts are no closer to their own headline than to another row's (margin {info['margin']:+.3f}); "
+                              f"if this holds, the readout is not being learned (Logs/REASONING_COT_DESIGN.md, reading C1)", flush=True)
                     wandb_log({"val/loss": val,
+                              **({"val/thought_ce": info["thought_ce"], "val/readout_margin": info["margin"]} if info else {}),
                               **{f"val/reward_{k}": v for k, v in rewards.items()}})
                     save_checkpoint(prefix, model, optimizer, epoch, i + 1, global_step,
-                                    best_val, val_loss=val, rl_baseline=rl_baseline)
+                                    best_val, val_loss=select, rl_baseline=rl_baseline)
                 elif main and global_step % ckpt_every == 0:
                     save_checkpoint(prefix, model, optimizer, epoch, i + 1, global_step, best_val,
                                     rl_baseline=rl_baseline)
@@ -3505,13 +3829,15 @@ def train(device, vae_enabled, rank=0, world_size=1):
         print(f"[epoch {epoch}] trained {done_rows} rows per rank in {spent / 60:.1f} min ({done_rows / spent:.1f} rows/s per rank, {world_size * done_rows / spent:.1f} rows/s overall; "
               f"includes the evaluations and checkpoints inside the epoch)")
         val = validate(model, codec, device, val_rows, coefs, val_sample, image_size)
-        best_val = min(best_val, val)
+        info = validate_readout(model, codec, device, val_rows) if readout else None
+        select = val + (COT_THOUGHT_COEF * info["thought_ce"] if info else 0.0)
+        best_val = min(best_val, select)
         rewards = evaluate_rewards(model, val_rows, sample_size=300, seed=epoch,
                                    image_size=image_size, device=device)
-        print(f"[epoch {epoch}] val_loss={val:.4f} (best={best_val:.4f}) rewards={rewards}" + trajectory_val_note())
+        print(f"[epoch {epoch}] val_loss={val:.4f} (best={best_val:.4f}) rewards={rewards}" + trajectory_val_note() + (readout_line(info) if readout else ""))
         wandb_log({"val/epoch_loss": val, "epoch": epoch})
         save_checkpoint(prefix, model, optimizer, epoch, len(order), global_step, best_val,
-                        val_loss=val, epoch_complete=True, rl_baseline=rl_baseline)
+                        val_loss=select, epoch_complete=True, rl_baseline=rl_baseline)
 
     barrier(is_distributed)
     if not main:
@@ -3663,6 +3989,12 @@ def reasoning_rl(device, rank=0, world_size=1):
         (p for p in model.parameters() if p.requires_grad), lr=rl_cfg["learning_rate"],
     )
 
+    # one file name for the RL stage of either kind of block, and loading tolerates missing or extra weights: never continue one kind from the other's files
+    own = find_weights(f"{rl_prefix}_expert_registry", "latest")
+    own_kind = _checkpoint_has_guidance(own) if own else None
+    if own_kind is not None and own_kind != bool(PHASE_CFG.get("readout")):
+        raise RuntimeError(f"{os.path.basename(own)} in {WEIGHTS_DIR} comes from an RL run of the other kind of block ({'with' if own_kind else 'without'} the chain of thought). "
+                           f"Move the {rl_prefix}_* files aside first.")
     er_path, training_state = _load_weights_with_fallback(
         model.expert_registry, f"{rl_prefix}_expert_registry", device)
     start_iter, baseline = 0, 0.0
@@ -3685,7 +4017,18 @@ def reasoning_rl(device, rank=0, world_size=1):
     rng = random.Random(gcfg["seed"] + rank)
     momentum = rl_cfg["baseline_momentum"]
 
+    readout_rows = []
+    if PHASE_CFG.get("readout") and COT_RL_COEF > 0:
+        readout_rows = cot_readout_rows()
+        if not readout_rows:
+            raise RuntimeError("RL on the chain of thought keeps the readout alive with rows that have worked solutions and found none in the text data: build it "
+                               "(R2T_MIX=v3 R2T_PHASE=cot_text sbatch reasoning_prepare_data.sh)")
+        if main:
+            print(f"[reasoning] RL with the chain of thought: every iteration also trains answer + thoughts on {rl_cfg['batch_size']} rows with worked solutions ({len(readout_rows)} available), "
+                  f"weight {COT_RL_COEF} (R2T_COT_RL_COEF)", flush=True)
+
     model.train()
+    step_guard = StepGuard() if readout_rows else None
     for it in range(start_iter, rl_cfg["iters"]):
         optimizer.zero_grad()
         batch_reward, batch_logprob, batch_pooled_state = [], [], []
@@ -3723,15 +4066,18 @@ def reasoning_rl(device, rank=0, world_size=1):
         koleo = koleo_loss(torch.stack(batch_pooled_state, dim=0))
         total_loss = pg_loss + rl_cfg["koleo_coef"] * koleo
         total_loss.backward()
+        # after the policy rows' graphs are freed: the supervised rows add their gradients one at a time
+        readout_ce = cot_readout_backward(model, codec, device, readout_rows, rng, rl_cfg["batch_size"], COT_RL_COEF) if readout_rows else None
         sync_gradients(model.parameters(), world_size)
-        optimizer.step()
+        if step_guard is None or step_guard.ok(model.parameters(), f"rl iteration {it + 1}", main):
+            optimizer.step()
 
         baseline = momentum * baseline + (1 - momentum) * rewards_t.mean().item()
 
         if main and (it + 1) % 50 == 0:
             print(f"  [rl] iter {it + 1}/{rl_cfg['iters']} "
                   f"mean_reward={rewards_t.mean().item():.3f} baseline={baseline:.3f} "
-                  f"pg_loss={pg_loss.item():.4f} koleo={koleo.item():.4f}")
+                  f"pg_loss={pg_loss.item():.4f} koleo={koleo.item():.4f}" + (f" readout_loss={readout_ce:.4f}" if readout_ce is not None else ""))
             # Same visibility as evaluate_rewards' sample logging -- `row`/
             # `pred` here are just whatever the inner loop last processed
             # this iter, cheap to reuse rather than a dedicated extra pass.
