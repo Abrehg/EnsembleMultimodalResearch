@@ -2,7 +2,7 @@
 
 A research codebase for a modular multimodal model: frozen encoders (text, vision, document-page OCR) feed one shared latent state, a router picks an expert, and the experts write the output. The central question of the project is whether **one reusable reasoning block** (a recurrent-depth transformer in the form of TRM) can be dropped into that state and raise accuracy across applications. The code trains the model stage by stage, with an acceptance test ("gate") between stages, and the repository also holds the evaluation, analysis and bookkeeping that go with each stage.
 
-*Status as of 2026-12-11. Everything below the progress table is written to be checked against the logs in [`Logs/`](Logs/).*
+*Status as of 2026-12-16. Everything below the progress table is written to be checked against the logs in [`Logs/`](Logs/).*
 
 ## Progress
 
@@ -15,21 +15,21 @@ Pipeline  [████░░░░░░]  4 of 10 stages done · 3 in progress
 | 1 | Text encoder pretraining | Done | Frozen from here on. |
 | 2 | Vision encoder pretraining | Done | Frozen from here on; its page-versus-blank sensitivity probe is not run yet. |
 | 3 | Text decoder (text-to-text, three stages) | Done | Decoder `cb` chosen as the base for every later stage (validation loss 3.7737). |
-| 4 | Reasoning block, text-only arms | In progress | The accuracy arms are trained and evaluated: none beats the decoder-only control. None of them produces a readable chain of thought, which is what the module is for, so a new arm (`cot`) is built. Its first GPU fit test failed; after fixing the causes it passed, and the full training run is next. |
+| 4 | Reasoning block, text-only arms | In progress | The accuracy arms are trained and evaluated: none beats the decoder-only control. None of them produces a readable chain of thought, which is what the module is for, so a new arm (`cot`) is built. It passed its GPU fit test and was trained in full on 2026-12-13, but its free-running thoughts are repetition loops that cannot be read, so the goal is not met yet. |
 | 5 | OCR encoder pretraining | Done | Gate passed on 2026-12-08, judged by the page-level read-out (character error rate 0.26, limit 0.30; the learned reader reads at 0.55). |
-| 6 | OCR-to-text stage | In progress | The pilot's tuning is done; its one training epoch is next. |
+| 6 | OCR-to-text stage | In progress | The one-epoch pilot is trained. The page lowers the answer loss only slightly (0.1 to 0.2 nats against a white page), and the stage's own evaluation has not been run. |
 | 7 | Reasoning with OCR (`ocr_reason`) | Not started | Waits for stage 6. |
 | 8 | Text-only reinforcement learning (`rl_text`) | In progress | Code and CPU tests are done, it does not need OCR, and its four training sets are built. It will run on the `cot` block once that arm passes its gate. |
 | 9 | Image stages (image-to-text, image reasoning) | Built, not run | Opt-in code paths exist and are tested locally only. |
 | 10 | Image RL and the smaller student model | Not started | Follows the image stages. |
 
-**Target:** the reasoning block with a readable, steerable trace, and text-only RL on it, by the end of December 2026.
+**Target:** the reasoning block with a readable, steerable trace, and text-only RL on it. Access to the cluster used so far ends on 2026-12-31, so the work moves to other hardware.
 
 ### Findings so far
 
 - **Text decoder.** The final decoder writes answers of the right form and is stable under training, but it is not a standalone answerer: free-running generation on long targets loops, and final-answer accuracy on worked math is close to zero. These limits were not moved by decoder depth, text volume, the loss recipe or the data mix. Details: [`TEXT_TO_TEXT_SUMMARY.md`](TEXT_TO_TEXT_SUMMARY.md).
 - **Reasoning block, so far a null result on text.** Against a decoder-only control trained on the same rows, TRM scores 0.266 versus 0.264 macro reward (difference +0.002, 95% interval [-0.014, +0.017]); the large gain over the stage-1 decoder is the stage's training, not the block. A diagnosis found that the adaptive-halting loop stopped after its first step, so the recursion was never used; a fixed-depth, deeply supervised arm and a depth-8 confirmation did not beat the control either. Tests of the block on its own show the mechanism works (pointer chasing with context 1.000 versus 0.314 without, and extra steps at test time help). Giving the block the question's token features as context did not change this (0.265 versus 0.264). Details: [`Logs/RUNS_CATALOG.md`](Logs/RUNS_CATALOG.md), [`Logs/CHANGELOG_reasoning_to_text.md`](Logs/CHANGELOG_reasoning_to_text.md).
-- **Chain of thought.** The goal is one block reused in a loop whose every step can be read as text and steered. A decode of the trained arms shows they do not do that: the chosen arm stops after one step, and the deeper arms say the answer at every step. The `cot` arm trains each step to write what that step of a worked solution is about, can take a guide text at any thought step, and is judged by readings fixed in advance, including whether steering a thought changes the answer. In small local fit tests the thoughts are learned and a steering sentence seen in training is obeyed; copying a sentence never seen, and the effect of a thought on the answer, are not shown. No full training run yet. Details: [`Logs/REASONING_COT_DESIGN.md`](Logs/REASONING_COT_DESIGN.md).
+- **Chain of thought.** The goal is one block reused in a loop whose every step can be read as text and steered. A decode of the trained arms shows they do not do that: the chosen arm stops after one step, and the deeper arms say the answer at every step. The `cot` arm trains each step to write what that step of a worked solution is about, can take a guide text at any thought step, and is judged by readings fixed in advance, including whether steering a thought changes the answer. In small local fit tests the thoughts are learned and a steering sentence seen in training is obeyed; copying a sentence never seen, and the effect of a thought on the answer, are not shown. In the first full run, giving step 1 another row's sentence moved it closer to that sentence than to its own in 0.89 of 64 validation rows, and the answer loss stayed about level with the decoder-only control (2.187 against 2.179), but the free-running thoughts are not readable; the cause is not established. One of the fixed readings is too weak: unreadable text can pass it. Details: [`Logs/REASONING_COT_DESIGN.md`](Logs/REASONING_COT_DESIGN.md).
 - **OCR encoder.** Per-patch character recognition is accurate (F1 about 0.98) and the characters of a page can be read from the encoder's output in order (error rate 0.26). A small learned reader on the same output does worse (0.55). Details: [`Logs/CHANGELOG_ocr_to_text.md`](Logs/CHANGELOG_ocr_to_text.md).
 
 ## The model

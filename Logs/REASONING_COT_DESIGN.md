@@ -42,12 +42,12 @@ It is a decode of the state the later steps are computed from, trained to resemb
 | 12-08 | GPU smoke + fit test (job 4964490): **failed**; causes in `RUNS_CATALOG.md` section 62 | done |
 | 12-11 | counter-guides, guard, corrected fit test (Round 20 of the changelog) | Claude |
 | 12-11 | `smoke_cot.sh` again (job 4971391): **passed** (`RUNS_CATALOG.md` section 63) | done |
-| 12-12 to 12-14 | full arm (`reasoning_text_arms.sh cot`, about a day on 6 GPUs plus queue); readout figures and `guide_followed` printed at every evaluation | user submits |
-| 12-14 to 12-15 | `eval_cot.sh` and the accuracy comparison; read C1 to C5 | |
-| 12-15 to 12-18 | one redesign and retrain if a gate reading or C5 fails | |
-| 12-18 to 12-22 | text-only RL on this arm, then `eval_cot` again | |
-| 12-22 to 12-27 | OCR path with this block, if the OCR gate passes | |
-| **12-27 to 12-31** | **copy weights, results, logs and the data that cannot be rebuilt off the cluster** | user |
+| 12-13 | full arm (job 4971405): trained; the free-running thoughts are not readable (`RUNS_CATALOG.md` section 64) | done |
+| next, on new hardware | on the trained weights, before any redesign: how well a guided step copies the given sentence, free decoding without repeats, then `eval_cot.sh` | |
+| then | one redesign and retrain; text-only RL; the OCR path with this block | |
+| **before 12-31** | **copy weights, results, logs and the data that cannot be rebuilt off the cluster** (in progress since 12-16; `RUNS_CATALOG.md` section 65) | |
+
+**Found on 2026-12-16:** reading C1 (more overlap with the row's own headline than with another's) can pass on text nobody can read. A readability reading is needed before the gate means what it says; its threshold is the user's decision and has not been set.
 
 ## Commands, in order (each waits for the one before)
 ```bash
